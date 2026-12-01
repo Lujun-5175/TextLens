@@ -14,6 +14,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use parking_lot::Mutex;
@@ -30,6 +31,10 @@ pub const BALL_MENU_LABEL: &str = "selection-ball-menu";
 pub const BALL_MENU_WIDTH: f64 = 248.0;
 pub const BALL_MENU_HEIGHT: f64 = 300.0;
 const BALL_MENU_GAP: f64 = 8.0;
+/// Set by the panel renderer once the page is alive. Re-opens before that must
+/// not call `show()`: WebView2 has not finished constructing the transparent
+/// window yet, which is the blank/flash path the hidden-create contract avoids.
+static BALL_MENU_READY: AtomicBool = AtomicBool::new(false);
 /// Default orb diameter in CSS pixels. The renderer draws the circle at 100%
 /// of the window, so a size change is a window resize.
 pub const BALL_LOGICAL_SIZE: f64 = 56.0;
@@ -324,11 +329,17 @@ pub fn toggle_menu(app: &AppHandle) -> Result<(), String> {
         // by deferring every native call to the renderer's prepare handshake.
         return create_menu_window(app).map_err(|error| format!("无法创建悬浮球菜单：{error}"));
     };
+    if !BALL_MENU_READY.load(Ordering::Acquire) {
+        // The renderer's own `show_ball_menu` will reveal it as soon as the
+        // page mounts; showing now would race WebView2 construction.
+        return Ok(());
+    }
     // Re-opens are safe: the window (and its WebView) already exist.
     reveal_menu(app)
 }
 
 fn create_menu_window(app: &AppHandle) -> tauri::Result<()> {
+    BALL_MENU_READY.store(false, Ordering::Release);
     let builder = WebviewWindowBuilder::new(
         app,
         BALL_MENU_LABEL,
@@ -369,6 +380,7 @@ pub fn reveal_menu(app: &AppHandle) -> Result<(), String> {
     }
     window.show().map_err(|error| error.to_string())?;
     let _ = window.set_focus();
+    BALL_MENU_READY.store(true, Ordering::Release);
     Ok(())
 }
 
@@ -384,23 +396,30 @@ fn position_menu(app: &AppHandle, menu: &WebviewWindow) -> tauri::Result<()> {
     let Ok(orb_size) = orb.outer_size() else {
         return Ok(());
     };
-    let scale = menu.scale_factor().unwrap_or(1.0);
-    let menu_width = (BALL_MENU_WIDTH * scale).round() as i32;
-    let menu_height = (BALL_MENU_HEIGHT * scale).round() as i32;
-    let gap = (BALL_MENU_GAP * scale).round() as i32;
     let monitor = orb
         .current_monitor()
         .ok()
         .flatten()
         .or_else(|| menu.current_monitor().ok().flatten());
-    let work_area = monitor.map(|monitor| {
-        let position = monitor.position();
-        let size = monitor.size();
+    // Size in the space of the monitor the orb is on, not the monitor the
+    // hidden panel happens to sit on: on a mixed-DPI desk those differ, and a
+    // 150% panel would be placed as if it were 100%.
+    let scale = monitor
+        .as_ref()
+        .map(|monitor| monitor.scale_factor())
+        .unwrap_or_else(|| menu.scale_factor().unwrap_or(1.0));
+    let menu_width = (BALL_MENU_WIDTH * scale).round() as i32;
+    let menu_height = (BALL_MENU_HEIGHT * scale).round() as i32;
+    let gap = (BALL_MENU_GAP * scale).round() as i32;
+    // Work area, not the full monitor: a bottom taskbar would otherwise hide
+    // the lower part of a panel clamped to the screen edge.
+    let work_area = monitor.as_ref().map(|monitor| {
+        let area = monitor.work_area();
         (
-            position.x,
-            position.y,
-            size.width as i32,
-            size.height as i32,
+            area.position.x,
+            area.position.y,
+            area.size.width as i32,
+            area.size.height as i32,
         )
     });
     let (x, y) = menu_position(

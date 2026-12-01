@@ -763,8 +763,11 @@ describe('ResultApp window interactions', () => {
         ])
       )
       // The composer chip clears once the request is accepted; the name stays
-      // visible in the conversation turn.
+      // visible in the conversation turn as a separate blue attachment line.
       expect(container.querySelector('.result-composer .result-attachment')).toBeNull()
+      const sentNames = container.querySelector('.result-turn--user .result-turn__attachments')
+      expect(sentNames).toHaveTextContent('截图 1')
+      expect(container.textContent).not.toContain('🖼')
     } finally {
       vi.restoreAllMocks()
       vi.unstubAllGlobals()
@@ -793,6 +796,110 @@ describe('ResultApp window interactions', () => {
       expect(screen.queryByText('截图 1')).not.toBeInTheDocument()
       // With no text and no image the send button is disabled again.
       expect(screen.getByRole('button', { name: '发送问题' })).toBeDisabled()
+    } finally {
+      vi.restoreAllMocks()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('restores pasted screenshots when preparation fails after acceptance', async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      fillStyle: '',
+      fillRect: vi.fn(),
+      drawImage: vi.fn()
+    } as never)
+    vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL')
+      .mockReturnValue('data:image/jpeg;base64,aGVsbG8=')
+    vi.stubGlobal('createImageBitmap', vi.fn(async () => ({ width: 800, height: 600 })))
+    try {
+      const { api, container } = await renderResult(askCompletedSession)
+      const input = screen.getByRole('textbox', { name: '继续提问' })
+      fireEvent.paste(input, {
+        clipboardData: { files: [new File(['x'], 'shot.png', { type: 'image/png' })] }
+      })
+      expect(await screen.findByText('截图 1')).toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole('button', { name: '发送问题' }))
+      await waitFor(() => expect(api.continueAction).toHaveBeenCalledOnce())
+      // Accepted sends clear the chips immediately...
+      expect(container.querySelector('.result-composer .result-attachment')).toBeNull()
+
+      // ...but preparation can still fail (conversation image cap, routing,
+      // keys). The drafts must come back with the question, not vanish.
+      const store = await import('./actionEventStore')
+      act(() => {
+        store.hydrateActionEventStore({
+          ...askCompletedSession,
+          requestId: 'request-followup',
+          requestGeneration: 2,
+          preparationFailure: {
+            requestId: 'request-followup',
+            requestGeneration: 2,
+            code: 'IMAGE_CAPACITY',
+            message: '对话中的图片总量过大，请新开一个会话',
+            retryable: true,
+            question: ''
+          }
+        })
+      })
+
+      expect(await screen.findByRole('alert')).toHaveTextContent('对话中的图片总量过大')
+      expect(container.querySelector('.result-composer .result-attachment')).toHaveTextContent('截图 1')
+    } finally {
+      vi.restoreAllMocks()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('shows a waiting placeholder instead of duplicating the previous answer', async () => {
+    const { continueAction } = await renderResult(askCompletedSession)
+    const reply = deferred<{ accepted: true; requestId: string }>()
+    continueAction.mockReturnValueOnce(reply.promise)
+    const input = screen.getByRole('textbox', { name: '继续提问' })
+
+    fireEvent.change(input, { target: { value: '追问' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => expect(continueAction).toHaveBeenCalledOnce())
+
+    // The store still holds the previous request's answer until `started`
+    // arrives; the optimistic bubble must not render it a second time.
+    expect(screen.getByText('正在等待模型响应…')).toBeInTheDocument()
+    expect(screen.getAllByText('可选择的结果')).toHaveLength(1)
+
+    await act(async () => {
+      reply.resolve({ accepted: true, requestId: 'request-followup' })
+      await reply.promise
+    })
+  })
+
+  it('caps overlapping pastes and never reuses a display name', async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      fillStyle: '',
+      fillRect: vi.fn(),
+      drawImage: vi.fn()
+    } as never)
+    vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL')
+      .mockReturnValue('data:image/jpeg;base64,aGVsbG8=')
+    vi.stubGlobal('createImageBitmap', vi.fn(async () => {
+      // Two paste handlers interleave their awaits, as in a double Ctrl+V.
+      await Promise.resolve()
+      return { width: 64, height: 64 }
+    }))
+    try {
+      const { container } = await renderResult(askCompletedSession)
+      const input = screen.getByRole('textbox', { name: '继续提问' })
+      const files = [1, 2, 3].map((index) => (
+        new File(['x'], `shot-${index}.png`, { type: 'image/png' })
+      ))
+      fireEvent.paste(input, { clipboardData: { files } })
+      fireEvent.paste(input, { clipboardData: { files } })
+
+      await waitFor(() => {
+        expect(container.querySelectorAll('.result-composer .result-attachment')).toHaveLength(4)
+      })
+      const names = Array.from(container.querySelectorAll('.result-composer .result-attachment'))
+        .map((chip) => chip.textContent?.replace('×', '').trim() ?? '')
+      expect(new Set(names).size).toBe(4)
     } finally {
       vi.restoreAllMocks()
       vi.unstubAllGlobals()
@@ -859,6 +966,60 @@ describe('ResultApp window interactions', () => {
       await retryPromise
     })
     await waitFor(() => expect(input).toHaveValue(''))
+  })
+
+  it('keeps the conversation scrollable while a follow-up waits for its first token', async () => {
+    const askSession = resultSnapshot({
+      actionId: 'ask-ai',
+      content: '',
+      contentScalarCount: 0,
+      transcript: askTranscript([['第一问', '第一答']])
+    })
+    const { continueAction, container } = await renderResult(askSession)
+    const scroller = container.querySelector<HTMLElement>('.result-content')
+    expect(scroller).not.toBeNull()
+    if (!scroller) return
+    // jsdom has no layout; give the scroller the geometry of a long chat.
+    // 500 is deliberately NOT the bottom (900 - 300): a regression that
+    // re-follows or resets would move the view and fail the assertion.
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, value: 300 },
+      scrollHeight: { configurable: true, value: 900 },
+      scrollTop: { configurable: true, writable: true, value: 500 }
+    })
+    act(() => window.dispatchEvent(new Event('resize')))
+    fireEvent.scroll(scroller)
+    await waitFor(() => expect(scroller.className).toContain('result-content--scrollable'))
+
+    const input = screen.getByRole('textbox', { name: '继续提问' })
+    fireEvent.change(input, { target: { value: '追问' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => expect(continueAction).toHaveBeenCalledOnce())
+
+    const store = await import('./actionEventStore')
+    act(() => {
+      store.hydrateActionEventStore({
+        ...askSession,
+        requestId: 'request-followup',
+        requestGeneration: 2,
+        status: 'streaming',
+        content: '',
+        thinkingContent: '',
+        contentScalarCount: 0,
+        // What the native side actually emits: the new user turn plus an
+        // empty streaming assistant placeholder.
+        transcript: askTranscript([['第一问', '第一答'], ['追问', '']], true)
+      })
+    })
+    await act(async () => {
+      await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()))
+    })
+
+    // The new request has no content yet, but the earlier turns still
+    // overflow: the scrollbar must not flicker off and the reader's position
+    // must not be rewritten.
+    expect(scroller.className).toContain('result-content--scrollable')
+    expect(scroller.scrollTop).toBe(500)
   })
 
   it('enables ask input on empty completed session and renders multi-turn transcript', async () => {

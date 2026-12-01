@@ -6,6 +6,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use parking_lot::{Mutex, RwLock};
@@ -115,23 +116,117 @@ impl SettingsRepository {
             // locked file) or a broken key store is not something a rename can
             // fix, and moving a valid settings file aside would lose it.
             Err(error @ (SettingsError::Json(_) | SettingsError::Validation(_))) => {
-                let backup = path.with_extension("json.bak");
-                let invalid = path.with_extension("json.invalid");
                 eprintln!(
                     "[settings] {} could not be loaded ({error}); recovering",
                     path.display()
                 );
-                let _ = fs::remove_file(&invalid);
-                if path.exists() {
-                    fs::rename(&path, &invalid)?;
-                }
-                if backup.exists() {
-                    fs::copy(&backup, &path)?;
-                }
-                Self::new_with_legacy_migration_deferred(&path)
+                Self::recover_damaged_settings(&path)
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Repairs a damaged settings file without ever returning its parse error.
+    /// Both the file and its backup can be unusable at the same time (a rollback
+    /// from a newer schema is enough), and setup aborts the whole process when
+    /// this returns `Err`, so the second failure must still produce defaults.
+    fn recover_damaged_settings(path: &Path) -> Result<Self, SettingsError> {
+        let backup = path.with_extension("json.bak");
+        // Move the damaged file out of the way first. If even that fails, it is
+        // left untouched and defaults live in memory only.
+        let moved_aside = Self::move_damaged_file(path, "invalid");
+
+        if moved_aside && backup.exists() {
+            match fs::copy(&backup, path) {
+                Ok(_) => match Self::new_with_legacy_migration_deferred(path) {
+                    Ok(repository) => return Ok(repository),
+                    Err(error @ (SettingsError::Json(_) | SettingsError::Validation(_))) => {
+                        eprintln!(
+                            "[settings] backup could not be loaded ({error}); using defaults"
+                        );
+                        // The promoted copy is the same unusable backup; keep
+                        // the original backup for inspection and clear the path.
+                        if !Self::move_damaged_file(path, "invalid-backup") {
+                            let _ = fs::remove_file(path);
+                        }
+                    }
+                    // A broken key store is not content damage; keep the old
+                    // failure mode instead of silently starting with no keys.
+                    Err(error) => return Err(error),
+                },
+                Err(error) => {
+                    eprintln!("[settings] backup promotion failed: {error}; using defaults");
+                    // A partial copy may exist; do not let the in-memory
+                    // fallback persist over whatever is still there.
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+
+        if moved_aside && !path.exists() {
+            // The damaged content is preserved, so the normal path may write
+            // normalized defaults exactly like a first run.
+            Self::new_with_legacy_migration_deferred(path)
+        } else {
+            // The damaged file could not be moved, so start from defaults in
+            // memory and skip the startup write. The first explicit settings
+            // change may overwrite it, but nothing is lost before that.
+            Self::from_defaults_without_persist(path.to_path_buf())
+        }
+    }
+
+    /// Best-effort sidelining of a damaged file under a unique name. Returns
+    /// true only when the original path is gone afterwards. A file held open
+    /// without delete sharing can still be copied, so preserve a copy even if
+    /// the original has to stay.
+    fn move_damaged_file(path: &Path, suffix: &str) -> bool {
+        let target = Self::unique_sidecar(path, suffix);
+        if fs::rename(path, &target).is_ok() {
+            return true;
+        }
+        if fs::copy(path, &target).is_ok() {
+            return fs::remove_file(path).is_ok();
+        }
+        false
+    }
+
+    /// Never reuse a sidecar from an earlier incident: the original
+    /// `settings.json.invalid` is evidence the user may still want.
+    fn unique_sidecar(path: &Path, suffix: &str) -> PathBuf {
+        let base = path.with_extension(format!("json.{suffix}"));
+        if !base.exists() {
+            return base;
+        }
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0);
+        let stamped = path.with_extension(format!("json.{suffix}.{stamp}"));
+        if !stamped.exists() {
+            return stamped;
+        }
+        for index in 1..1000 {
+            let candidate = path.with_extension(format!("json.{suffix}.{stamp}.{index}"));
+            if !candidate.exists() {
+                return candidate;
+            }
+        }
+        stamped
+    }
+
+    /// Startup fallback for a file we could not even move aside: usable
+    /// defaults in memory, no startup write, so the damaged bytes are not
+    /// overwritten until the user explicitly saves settings.
+    fn from_defaults_without_persist(path: PathBuf) -> Result<Self, SettingsError> {
+        let secrets = Arc::new(LocalEncryptedStore::for_settings_file(&path)?);
+        Ok(Self {
+            path,
+            state: RwLock::new(Arc::new(AppSettings::default())),
+            write_serial: Arc::new(Mutex::new(())),
+            persist_generation: Arc::new(AtomicU64::new(0)),
+            result_size_epoch: AtomicU64::new(0),
+            secrets,
+        })
     }
 
     fn new_with_legacy_migration_impl(
@@ -2710,6 +2805,69 @@ mod tests {
         let repository = SettingsRepository::open_or_recover(&path).expect("recovered");
         assert!(!repository.get_settings().actions.is_empty());
         assert!(path.with_extension("json.invalid").exists());
+    }
+
+    fn preserved_settings_files(directory: &Path) -> Vec<String> {
+        fs::read_dir(directory)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("settings.json.invalid"))
+            .collect()
+    }
+
+    #[test]
+    fn startup_falls_back_to_defaults_when_the_backup_is_damaged_too() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        fs::write(&path, b"{ not json").unwrap();
+        fs::write(path.with_extension("json.bak"), b"also not json").unwrap();
+
+        // Returning the backup's parse error here used to abort setup with no
+        // visible console, and every launch repeated the same recovery.
+        let repository = SettingsRepository::open_or_recover(&path).expect("defaults");
+        assert_eq!(repository.get_settings().version, SETTINGS_VERSION);
+        assert!(!repository.get_settings().actions.is_empty());
+        // The damaged primary and the promoted-but-unusable backup copy are
+        // both kept for inspection.
+        let preserved = preserved_settings_files(directory.path());
+        assert_eq!(preserved.len(), 2);
+        assert!(preserved
+            .iter()
+            .any(|name| name.starts_with("settings.json.invalid-backup")));
+        // The original backup is untouched, and a second launch loads cleanly.
+        assert!(path.with_extension("json.bak").exists());
+        SettingsRepository::open_or_recover(&path).expect("second start");
+    }
+
+    #[test]
+    fn startup_promotes_a_valid_backup_and_preserves_the_damaged_file() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let backup = path.with_extension("json.bak");
+        let mut settings = AppSettings::default();
+        settings.enabled = !settings.enabled;
+        let expected_enabled = settings.enabled;
+        fs::write(&backup, serde_json::to_vec(&settings).unwrap()).unwrap();
+        fs::write(&path, b"{ broken").unwrap();
+
+        let repository = SettingsRepository::open_or_recover(&path).expect("backup");
+        assert_eq!(repository.get_settings().enabled, expected_enabled);
+        assert_eq!(preserved_settings_files(directory.path()).len(), 1);
+        assert!(backup.exists());
+    }
+
+    #[test]
+    fn startup_never_overwrites_an_earlier_preserved_copy() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let earlier = path.with_extension("json.invalid");
+        fs::write(&earlier, b"older evidence").unwrap();
+        fs::write(&path, b"{ broken").unwrap();
+
+        SettingsRepository::open_or_recover(&path).expect("recovered");
+        assert_eq!(fs::read(&earlier).unwrap(), b"older evidence");
+        assert_eq!(preserved_settings_files(directory.path()).len(), 2);
     }
 
     #[test]

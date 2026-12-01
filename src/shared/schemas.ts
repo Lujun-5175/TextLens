@@ -801,6 +801,8 @@ export const transcriptTurnSchema = z.object({
   id: z.string().min(1).max(256),
   role: z.enum(['user', 'assistant']),
   content: z.string(),
+  // Display names of pasted screenshots; absent when the turn has no images.
+  attachments: z.array(z.string().min(1).max(64)).max(4).optional(),
   streaming: z.boolean(),
   scalarCount: wireCounterSchema
 }).strict().refine((turn) => countUnicodeScalars(turn.content) === turn.scalarCount, {

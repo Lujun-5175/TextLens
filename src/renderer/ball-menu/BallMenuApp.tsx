@@ -30,22 +30,45 @@ export function BallMenuApp(): JSX.Element {
     void Promise.resolve(window.textLens.showBallMenu?.()).catch(() => undefined)
   }, [])
 
-  useEffect(() => {
-    let cancelled = false
-    void (async () => {
-      try {
-        const loaded = await window.textLens.getBallSettings?.()
-        if (!cancelled && loaded) setSettings(loaded)
-      } catch (loadError) {
-        if (!cancelled) setError(getErrorMessage(loadError, '无法读取悬浮球设置'))
+  const loadSettings = useCallback(async (): Promise<void> => {
+    try {
+      const loaded = await window.textLens.getBallSettings?.()
+      if (loaded) {
+        setSettings(loaded)
+        setError('')
       }
-    })()
-    return () => {
-      cancelled = true
+    } catch (loadError) {
+      setError(getErrorMessage(loadError, '无法读取悬浮球设置'))
     }
   }, [])
 
   useEffect(() => {
+    void loadSettings()
+  }, [loadSettings])
+
+  useEffect(() => {
+    // The panel keeps its React tree between shows (the native window is only
+    // hidden), so any state changed from the tray or the settings page would
+    // go stale. Refetch whenever a settings change lands.
+    const unsubscribe = window.textLens.onSettingsChanged?.(() => {
+      void loadSettings()
+    })
+    return () => {
+      unsubscribe?.()
+    }
+  }, [loadSettings])
+
+  useEffect(() => {
+    let armTimer: number | null = null
+    const arm = (): void => {
+      // See the blur listener below: closing is armed only after the window has
+      // settled, so creation-time focus churn cannot dismiss the panel.
+      armed.current = false
+      if (armTimer !== null) window.clearTimeout(armTimer)
+      armTimer = window.setTimeout(() => {
+        armed.current = true
+      }, 600)
+    }
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key === 'Escape') {
         event.preventDefault()
@@ -56,21 +79,26 @@ export function BallMenuApp(): JSX.Element {
     // closes as soon as the user clicks anywhere else. The first few hundred
     // milliseconds are exempt: WebView2 hands the new window focus, then takes
     // it back while the user's own window regains activation, and closing on
-    // that bounce made the panel flash and disappear.
+    // that bounce made the panel flash and disappear. The timer used to start
+    // once at mount, which left every later open unarmed.
     const onBlur = (): void => {
       if (armed.current) close()
     }
-    const timer = window.setTimeout(() => {
-      armed.current = true
-    }, 600)
+    const onFocus = (): void => {
+      arm()
+      void loadSettings()
+    }
+    arm()
     window.addEventListener('keydown', onKeyDown)
     window.addEventListener('blur', onBlur)
+    window.addEventListener('focus', onFocus)
     return () => {
-      window.clearTimeout(timer)
+      if (armTimer !== null) window.clearTimeout(armTimer)
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('blur', onBlur)
+      window.removeEventListener('focus', onFocus)
     }
-  }, [close])
+  }, [close, loadSettings])
 
   const apply = useCallback(async (update: BallSettingsUpdate): Promise<void> => {
     setBusy(true)

@@ -26,18 +26,22 @@ export function hasVerticalOverflow(element: HTMLElement): boolean {
  * Enables the native scrollbar only when the result really exceeds its
  * viewport. The measured track inset keeps the draggable scrollbar within
  * the middle half of the result area on older WKWebView releases as well.
+ *
+ * This hook is measurement-only: it must never move the scroll position.
+ * A forced `scrollTop = 0` here used to run whenever the current request had
+ * not produced its first token yet, which yanked every follow-up back to the
+ * very first turn of the conversation.
  */
 export function useResultContentOverflow(
   scrollRef: RefObject<HTMLDivElement | null>,
-  observedRef: RefObject<HTMLDivElement | null>,
-  enabled: boolean
+  observedRef: RefObject<HTMLDivElement | null>
 ): ResultContentOverflowState {
   const [state, setState] = useState<ResultContentOverflowState>(INITIAL_STATE)
   const frameRef = useRef<number | null>(null)
 
   const measure = useCallback((): void => {
     const element = scrollRef.current
-    const isOverflowing = Boolean(element && enabled && hasVerticalOverflow(element))
+    const isOverflowing = Boolean(element && hasVerticalOverflow(element))
     const trackMarginPx = isOverflowing && element
       ? Math.max(0, Math.ceil(element.clientHeight / 4))
       : 0
@@ -47,9 +51,7 @@ export function useResultContentOverflow(
         ? current
         : { isOverflowing, trackMarginPx }
     ))
-
-    if (!isOverflowing && element && element.scrollTop !== 0) element.scrollTop = 0
-  }, [enabled, scrollRef])
+  }, [scrollRef])
 
   const scheduleMeasure = useCallback((): void => {
     if (frameRef.current !== null) return

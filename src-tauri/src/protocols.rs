@@ -179,11 +179,7 @@ pub(crate) fn build_base_body(
                 "messages": turns,
             });
             if !system.is_empty() {
-                body["system"] = json!(system.join(
-                    "
-
-"
-                ));
+                body["system"] = json!(system.join("\n\n"));
             }
             body
         }
@@ -208,9 +204,7 @@ pub(crate) fn build_base_body(
             });
             if !system.is_empty() {
                 body["systemInstruction"] = json!({
-                    "parts": [{ "text": system.join("
-
-") }],
+                    "parts": [{ "text": system.join("\n\n") }],
                 });
             }
             body
@@ -238,10 +232,8 @@ fn openai_chat_content(message: &ChatMessage) -> Value {
     if message.images.is_empty() {
         return json!(message.content);
     }
-    let mut parts = Vec::new();
-    if !message.content.trim().is_empty() {
-        parts.push(json!({ "type": "text", "text": message.content }));
-    }
+    // Image-only turns still need an instruction; message_text supplies it.
+    let mut parts = vec![json!({ "type": "text", "text": message_text(message) })];
     for image in &message.images {
         parts.push(json!({
             "type": "image_url",
@@ -256,10 +248,7 @@ fn openai_responses_content(message: &ChatMessage) -> Value {
     if message.images.is_empty() {
         return json!(message.content);
     }
-    let mut parts = Vec::new();
-    if !message.content.trim().is_empty() {
-        parts.push(json!({ "type": "input_text", "text": message.content }));
-    }
+    let mut parts = vec![json!({ "type": "input_text", "text": message_text(message) })];
     for image in &message.images {
         parts.push(json!({
             "type": "input_image",
@@ -273,10 +262,7 @@ fn anthropic_content(message: &ChatMessage) -> Value {
     if message.images.is_empty() {
         return json!(message.content);
     }
-    let mut parts = Vec::new();
-    if !message.content.trim().is_empty() {
-        parts.push(json!({ "type": "text", "text": message.content }));
-    }
+    let mut parts = vec![json!({ "type": "text", "text": message_text(message) })];
     for image in &message.images {
         parts.push(json!({
             "type": "image",
@@ -292,7 +278,9 @@ fn anthropic_content(message: &ChatMessage) -> Value {
 
 fn gemini_parts(message: &ChatMessage) -> Value {
     let mut parts = Vec::new();
-    if !message.content.trim().is_empty() {
+    if !message.images.is_empty() {
+        parts.push(json!({ "text": message_text(message) }));
+    } else if !message.content.trim().is_empty() {
         parts.push(json!({ "text": message.content }));
     }
     for image in &message.images {
@@ -949,6 +937,38 @@ mod tests {
         );
         assert!(chat["messages"][0].get("images").is_none());
         assert!(responses["input"][0].get("images").is_none());
+
+        // Anthropic: an `image` block with a base64 source.
+        let anthropic = build_base_body(ProviderProtocol::AnthropicMessages, "model", &messages);
+        assert_eq!(
+            anthropic["messages"][0]["content"][0]["text"],
+            "这张图里是什么"
+        );
+        assert_eq!(anthropic["messages"][0]["content"][1]["type"], "image");
+        assert_eq!(
+            anthropic["messages"][0]["content"][1]["source"]["type"],
+            "base64"
+        );
+        assert_eq!(
+            anthropic["messages"][0]["content"][1]["source"]["media_type"],
+            "image/jpeg"
+        );
+        assert_eq!(
+            anthropic["messages"][0]["content"][1]["source"]["data"],
+            "aGVsbG8="
+        );
+
+        // Gemini: inline_data with the snake_case proto field names.
+        let gemini = build_base_body(ProviderProtocol::Gemini, "model", &messages);
+        assert_eq!(gemini["contents"][0]["parts"][0]["text"], "这张图里是什么");
+        assert_eq!(
+            gemini["contents"][0]["parts"][1]["inline_data"]["mime_type"],
+            "image/jpeg"
+        );
+        assert_eq!(
+            gemini["contents"][0]["parts"][1]["inline_data"]["data"],
+            "aGVsbG8="
+        );
     }
 
     #[test]
@@ -959,12 +979,32 @@ mod tests {
             data: "aGVsbG8=".to_owned(),
         };
         let messages = vec![ChatMessage::user_with_images(String::new(), vec![image])];
+
+        let chat = build_base_body(ProviderProtocol::OpenAiChat, "model", &messages);
+        assert_eq!(chat["messages"][0]["content"][0]["type"], "text");
+        assert_eq!(chat["messages"][0]["content"][0]["text"], IMAGE_ONLY_PROMPT);
+        assert_eq!(chat["messages"][0]["content"][1]["type"], "image_url");
+
         let responses = build_base_body(ProviderProtocol::OpenAiResponses, "model", &messages);
-        // No empty text part; the image is the whole message.
+        assert_eq!(responses["input"][0]["content"][0]["type"], "input_text");
         assert_eq!(
-            responses["input"][0]["content"].as_array().unwrap().len(),
-            1
+            responses["input"][0]["content"][0]["text"],
+            IMAGE_ONLY_PROMPT
         );
-        assert_eq!(responses["input"][0]["content"][0]["type"], "input_image");
+        assert_eq!(responses["input"][0]["content"][1]["type"], "input_image");
+
+        let anthropic = build_base_body(ProviderProtocol::AnthropicMessages, "model", &messages);
+        assert_eq!(
+            anthropic["messages"][0]["content"][0]["text"],
+            IMAGE_ONLY_PROMPT
+        );
+        assert_eq!(anthropic["messages"][0]["content"][1]["type"], "image");
+
+        let gemini = build_base_body(ProviderProtocol::Gemini, "model", &messages);
+        assert_eq!(gemini["contents"][0]["parts"][0]["text"], IMAGE_ONLY_PROMPT);
+        assert_eq!(
+            gemini["contents"][0]["parts"][1]["inline_data"]["mime_type"],
+            "image/png"
+        );
     }
 }

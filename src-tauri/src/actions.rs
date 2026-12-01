@@ -2218,34 +2218,21 @@ fn transcript_for_messages(
                 ChatRole::User => TranscriptRole::User,
                 ChatRole::Assistant => TranscriptRole::Assistant,
             };
-            // The transcript is display-only, so an image-only turn still
-            // needs its names visible. The model never sees this marker.
-            let content = if message.images.is_empty() {
-                message.content.clone()
-            } else {
-                let names = message
-                    .images
-                    .iter()
-                    .map(|image| image.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join("、");
-                if message.content.trim().is_empty() {
-                    format!("🖼 {names}")
-                } else {
-                    format!(
-                        "{}
-
-🖼 {names}",
-                        message.content
-                    )
-                }
-            };
+            // The transcript is display-only. Attachment names travel as a
+            // separate field so the renderer can style them; the model never
+            // sees this representation.
+            let attachments = message
+                .images
+                .iter()
+                .map(|image| image.name.clone())
+                .collect();
             Some(TranscriptTurn {
                 id: String::new(),
                 role,
-                content: content.clone(),
+                content: message.content.clone(),
+                attachments,
                 streaming: false,
-                scalar_count: content.chars().count() as u64,
+                scalar_count: message.content.chars().count() as u64,
             })
         })
         .collect();
@@ -2257,6 +2244,7 @@ fn transcript_for_messages(
             id: String::new(),
             role: TranscriptRole::Assistant,
             content: content.to_owned(),
+            attachments: Vec::new(),
             streaming,
             scalar_count,
         });
@@ -4779,6 +4767,42 @@ mod tests {
                 vec![broken]
             )])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn image_turn_names_are_structured_not_part_of_the_body() {
+        let image = ChatImage {
+            name: "截图 1".to_owned(),
+            media_type: "image/jpeg".to_owned(),
+            data: "aGVsbG8=".to_owned(),
+        };
+        let turns = transcript_for_messages(
+            &[
+                ChatMessage::system("seed".to_owned()),
+                ChatMessage::user_with_images(String::new(), vec![image.clone()]),
+                ChatMessage::user_with_images("这张图报错在哪".to_owned(), vec![image]),
+            ],
+            "session",
+            "",
+            0,
+            false,
+        );
+
+        // A trailing user turn also gets the placeholder assistant turn.
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turns[0].content, "");
+        assert_eq!(turns[0].attachments, vec!["截图 1".to_owned()]);
+        assert_eq!(turns[0].scalar_count, 0);
+        assert_eq!(turns[1].content, "这张图报错在哪");
+        assert_eq!(turns[1].attachments, vec!["截图 1".to_owned()]);
+        assert_eq!(turns[2].role, TranscriptRole::Assistant);
+        assert!(turns[2].attachments.is_empty());
+        // The blue line is display metadata, never smuggled into the text.
+        assert!(!turns.iter().any(|turn| turn.content.contains('🖼')));
+        assert_eq!(
+            turns[1].scalar_count,
+            "这张图报错在哪".chars().count() as u64
         );
     }
 

@@ -6,6 +6,13 @@ export interface TranscriptTurn {
   id: string
   role: TranscriptRole
   content: string
+  /** Display names of pasted image attachments on this turn. Pixels are never
+      part of the transcript; the names render as a separately styled line. */
+  attachments?: string[]
+  /** Optimistic assistant placeholder shown between sending and the native
+      `started` event. The store still holds the previous answer then, so this
+      bubble must not render it as if it belonged to the new question. */
+  awaitingStart?: boolean
   streaming: boolean
   /** Unicode scalar count of `content`. Streaming patches supply it from the
       event store so per-frame renders stay O(1); absent values fall
@@ -24,27 +31,39 @@ export function isAskAction(kind: string | undefined): boolean {
   return kind === 'ask'
 }
 
-export function appendUserTurn(turns: TranscriptTurn[], question: string): TranscriptTurn[] {
+export function appendUserTurn(
+  turns: TranscriptTurn[],
+  question: string,
+  attachments: string[] = []
+): TranscriptTurn[] {
   const content = question.trim()
-  if (!content) return turns
+  // An image-only question still produces a turn: the names tell the user
+  // what was sent, and the native transcript carries the same shape.
+  if (!content && attachments.length === 0) return turns
   return [
     ...turns,
     {
       id: nextTurnId(),
       role: 'user',
       content,
+      ...(attachments.length > 0 ? { attachments } : {}),
       streaming: false
     }
   ]
 }
 
-export function beginAssistantTurn(turns: TranscriptTurn[], turnId: string): TranscriptTurn[] {
+export function beginAssistantTurn(
+  turns: TranscriptTurn[],
+  turnId: string,
+  awaitingStart = false
+): TranscriptTurn[] {
   return [
     ...turns,
     {
       id: turnId,
       role: 'assistant',
       content: '',
+      ...(awaitingStart ? { awaitingStart: true } : {}),
       streaming: true
     }
   ]
@@ -52,8 +71,14 @@ export function beginAssistantTurn(turns: TranscriptTurn[], turnId: string): Tra
 
 export function transcriptToPlainText(turns: TranscriptTurn[]): string {
   return turns
-    .filter((turn) => turn.content.trim().length > 0)
-    .map((turn) => `${turn.role === 'user' ? '你' : 'AI'}：\n${turn.content}`)
+    .filter((turn) => (
+      turn.content.trim().length > 0 || (turn.attachments?.length ?? 0) > 0
+    ))
+    .map((turn) => {
+      const lines = [turn.content.trim()]
+      if (turn.attachments?.length) lines.push(`（图片：${turn.attachments.join('、')}）`)
+      return `${turn.role === 'user' ? '你' : 'AI'}：\n${lines.filter(Boolean).join('\n')}`
+    })
     .join('\n\n')
 }
 
@@ -80,7 +105,10 @@ export function patchStreamingAssistant(
     ...current,
     content,
     streaming,
-    scalarCount: scalarCount ?? countUnicodeScalars(content)
+    scalarCount: scalarCount ?? countUnicodeScalars(content),
+    // Once real content arrives the request has started; the previous
+    // answer can no longer be mistaken for this turn.
+    ...(current.awaitingStart ? { awaitingStart: undefined } : {})
   }
   return next
 }

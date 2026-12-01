@@ -129,7 +129,7 @@ export function BallPanel({ askActions, onConfigureActions }: BallPanelProps): J
         <div className="setting-row setting-row--stackable">
           <div>
             <strong>大小</strong>
-            <p>调整后立即生效，也会同步到托盘菜单。也可以直接右键悬浮球循环切换。</p>
+            <p>调整后立即生效，也会同步到托盘菜单。也可以右键悬浮球，在浮窗里直接切换。</p>
           </div>
           <div className="segmented-control ball-size-control" role="group" aria-label="悬浮球大小">
             {BALL_SIZE_OPTIONS.map((option) => {

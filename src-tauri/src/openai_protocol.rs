@@ -244,8 +244,10 @@ impl SseDecoder {
             Ok(DecodedSseEvent::Ignored)
         } else {
             let data = data_lines.join("\n");
-            if data.is_empty() {
-                Err(ProtocolError::MalformedJson)
+            // Bare `data:` frames are keep-alives on several compatible
+            // gateways (the SSE spec dispatches an empty event, not an error).
+            if data.trim().is_empty() {
+                Ok(DecodedSseEvent::Ignored)
             } else if data == "[DONE]" {
                 self.state = SseState::Done;
                 Ok(DecodedSseEvent::Done)
@@ -262,16 +264,34 @@ impl SseDecoder {
     }
 
     pub(crate) fn finish(self) -> Result<SseTermination, ProtocolError> {
-        if self.consumed != self.buffer.len() {
-            return Err(ProtocolError::PartialEvent);
-        }
-
+        // A terminal marker already ended the stream. Whatever trails it —
+        // a lone newline, a keep-alive without its blank line — cannot make
+        // the answer incomplete; the old order of this check turned a complete
+        // response into INCOMPLETE_STREAM on proxies that append `\n` at close.
         match self.state {
-            SseState::Done => Ok(SseTermination::Done),
-            SseState::FinishSeen => Ok(SseTermination::FinishReason),
-            SseState::Open => Ok(SseTermination::CleanEofUnverified),
-            SseState::Error => Err(ProtocolError::MalformedJson),
+            SseState::Done => return Ok(SseTermination::Done),
+            SseState::FinishSeen => return Ok(SseTermination::FinishReason),
+            SseState::Error => return Err(ProtocolError::MalformedJson),
+            SseState::Open => {}
         }
+        let trailing = &self.buffer[self.consumed..];
+        if trailing
+            .iter()
+            .all(|byte| matches!(byte, b'\r' | b'\n' | b' ' | b'\t'))
+        {
+            return Ok(SseTermination::CleanEofUnverified);
+        }
+        // Some gateways close right after `data: [DONE]\n` without the blank
+        // line that would normally dispatch the event.
+        let without_line_endings = trailing
+            .iter()
+            .copied()
+            .filter(|byte| !matches!(byte, b'\r' | b'\n' | b' ' | b'\t'))
+            .collect::<Vec<_>>();
+        if without_line_endings.as_slice() == b"data:[DONE]" {
+            return Ok(SseTermination::Done);
+        }
+        Err(ProtocolError::PartialEvent)
     }
 
     #[cfg(test)]
@@ -1063,6 +1083,31 @@ mod tests {
 
         let eof = decode_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n").unwrap();
         assert_eq!(eof.termination, SseTermination::CleanEofUnverified);
+    }
+
+    #[test]
+    fn protocol_tolerates_trailing_whitespace_keepalives_and_an_unterminated_done() {
+        for wire in [
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\ndata: [DONE]\n".as_slice(),
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\ndata: [DONE]\n\n\n"
+                .as_slice(),
+        ] {
+            assert_eq!(decode_all(wire).unwrap().termination, SseTermination::Done);
+        }
+
+        // finish_reason followed only by an extra newline is still complete.
+        let finish = decode_all(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}\n\n\n",
+        )
+        .unwrap();
+        assert_eq!(finish.termination, SseTermination::FinishReason);
+
+        // Bare data: frames are keep-alives, before and after the terminal event.
+        let keepalives = decode_all(
+            b"data:\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\ndata:\n\ndata: [DONE]\n\ndata:\n\n",
+        )
+        .unwrap();
+        assert_eq!(keepalives.termination, SseTermination::Done);
     }
 
     #[test]

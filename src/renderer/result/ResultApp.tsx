@@ -2,6 +2,7 @@ import { StreamingText } from './StreamingText'
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -440,22 +441,34 @@ function ResultContentFrame({
   scrollRef,
   observedRef,
   resetKey,
-  status,
+  hasConversationTurns,
   onPointerUp,
   children
 }: {
   scrollRef: RefObject<HTMLDivElement | null>
   observedRef: RefObject<HTMLDivElement | null>
   resetKey: string | null
-  status: ResultState['status']
+  hasConversationTurns: boolean
   onPointerUp: (event: ReactPointerEvent<HTMLDivElement>) => void
   children(activity: { hasContent: boolean; hasThinking: boolean }): JSX.Element
 }): JSX.Element {
   const hasContent = useResultField((state) => state.content.length > 0)
   const hasThinking = useResultField((state) => state.thinkingContent.length > 0)
   const handleScroll = useAutoFollowOutput(scrollRef, observedRef, resetKey)
-  const waiting = status === 'streaming' && !hasContent && !hasThinking
-  const contentOverflow = useResultContentOverflow(scrollRef, observedRef, !waiting)
+  const contentOverflow = useResultContentOverflow(scrollRef, observedRef)
+
+  // Open at the bottom exactly once. A restored conversation hydrates after
+  // mount, and the reveal handshake can finish before the ResizeObserver's
+  // rAF, so this has to run in a layout effect to be pre-paint.
+  const positionedRef = useRef(false)
+  useLayoutEffect(() => {
+    if (positionedRef.current) return
+    const element = scrollRef.current
+    if (!element) return
+    if (!hasContent && !hasThinking && !hasConversationTurns) return
+    positionedRef.current = true
+    element.scrollTop = Math.max(0, element.scrollHeight - element.clientHeight)
+  }, [hasContent, hasThinking, hasConversationTurns, scrollRef])
 
   return (
     <div
@@ -575,6 +588,11 @@ function ResultSessionApp({
   // Names are numbered for the life of the window and never reused, so a chip
   // removed in the middle does not make the next one look like a duplicate.
   const attachmentSeq = useRef(0)
+  // Slots claimed by paste batches still being decoded. Without this, two
+  // quick pastes both read the same `attachments.length` and can exceed the
+  // cap or hand out the same display name twice (which broke the × button,
+  // because removal matched by name).
+  const attachmentReservations = useRef(0)
   const [followUpSubmitting, setFollowUpSubmitting] = useState(false)
   const [revealCommitted, setRevealCommitted] = useState(false)
   const [bootstrapMessage, setBootstrapMessage] = useState('')
@@ -604,7 +622,12 @@ function ResultSessionApp({
   const followUpComposing = useRef(false)
   const followUpRef = useRef<HTMLTextAreaElement | null>(null)
   const askOriginalDefaulted = useRef(false)
-  const pendingFollowUp = useRef<{ question: string; requestId: string | null } | null>(null)
+  const pendingFollowUp = useRef<{
+    question: string
+    requestId: string | null
+    /** Drafts cleared from the composer, kept so a failure restores them. */
+    attachments: AttachmentDraft[]
+  } | null>(null)
   const askStreamRenderRef = useRef<{
     requestId: string | null
     firstContentSeeded: boolean
@@ -637,7 +660,9 @@ function ResultSessionApp({
   const effectiveModelRoute = committedProviderId && committedModelId
     ? { providerId: committedProviderId, modelId: committedModelId }
     : modelRouteFromSnapshot(session) ?? defaultModelRoute
-  const hasTurns = turns.some((turn) => turn.content.trim().length > 0)
+  const hasTurns = turns.some((turn) => (
+    turn.content.trim().length > 0 || (turn.attachments?.length ?? 0) > 0
+  ))
   const modelGroups = useMemo(() => (
     settings?.providers
       .filter((provider) => provider.enabled !== false && provider.models.length > 0)
@@ -688,11 +713,24 @@ function ResultSessionApp({
     pendingTranslation.current = null
   }, [])
 
+  const restorePendingAttachments = useCallback((pending: {
+    attachments: AttachmentDraft[]
+  }): void => {
+    if (pending.attachments.length === 0) return
+    // A failure can land after the user pasted new images; keep theirs.
+    setAttachments((current) => (current.length > 0 ? current : pending.attachments))
+  }, [])
+
   const reconcilePendingFollowUp = useCallback(
-    (pending: { question: string; requestId: string | null }): void => {
+    (pending: {
+      question: string
+      requestId: string | null
+      attachments: AttachmentDraft[]
+    }): void => {
       const latest = getActionEventSnapshot()
       if (latest.preparationFailure && (!pending.requestId || latest.preparationFailure.requestId === pending.requestId)) {
         setFollowUpQuestion((current) => current || latest.preparationFailure?.question || pending.question)
+        restorePendingAttachments(pending)
         pendingFollowUp.current = null
         return
       }
@@ -702,9 +740,10 @@ function ResultSessionApp({
         setFollowUpQuestion((current) => current === pending.question ? '' : current)
       } else if (latest.status === 'error' || latest.status === 'cancelled') {
         setFollowUpQuestion((current) => current || pending.question)
+        restorePendingAttachments(pending)
       }
     },
-    []
+    [restorePendingAttachments]
   )
 
   const handleAskStream = useCallback(
@@ -917,26 +956,33 @@ function ResultSessionApp({
   const addPastedImages = useCallback(async (files: File[]): Promise<void> => {
     const images = files.filter((file) => file.type.startsWith('image/'))
     if (images.length === 0) return
-    const room = MAX_ATTACHMENTS - attachments.length
+    const room = MAX_ATTACHMENTS - attachments.length - attachmentReservations.current
     if (room <= 0) {
       setCommandMessage(`最多附带 ${MAX_ATTACHMENTS} 张图片`)
       return
     }
+    const batch = images.slice(0, room)
+    attachmentReservations.current += batch.length
     const prepared: AttachmentDraft[] = []
-    for (const file of images.slice(0, room)) {
-      const draft = await prepareImageAttachment(file, `截图 ${attachmentSeq.current + 1}`)
-      if (draft) {
+    try {
+      for (const file of batch) {
+        // Reserve the number before decoding so overlapping batches cannot
+        // produce two `截图 N` chips.
         attachmentSeq.current += 1
-        prepared.push(draft)
+        const draft = await prepareImageAttachment(file, `截图 ${attachmentSeq.current}`)
+        if (draft) prepared.push(draft)
       }
-    }
-    if (images.length > room) {
-      setCommandMessage(`最多附带 ${MAX_ATTACHMENTS} 张图片，多余的已忽略`)
+    } finally {
+      attachmentReservations.current -= batch.length
     }
     if (prepared.length > 0) {
-      setAttachments((current) => [...current, ...prepared])
-    } else if (images.length <= room) {
-      setCommandMessage('无法读取这张图片')
+      setAttachments((current) => [...current, ...prepared].slice(0, MAX_ATTACHMENTS))
+    }
+    const unreadable = batch.length - prepared.length
+    if (images.length > room) {
+      setCommandMessage(`最多附带 ${MAX_ATTACHMENTS} 张图片，多余的已忽略`)
+    } else if (unreadable > 0) {
+      setCommandMessage(`有 ${unreadable} 张图片无法读取`)
     }
   }, [attachments.length])
 
@@ -965,11 +1011,18 @@ function ResultSessionApp({
           typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
             ? crypto.randomUUID()
             : `assistant-${Date.now()}`
-        // Image-only sends still need something in the optimistic bubble; the
-        // native transcript replaces it with the numbered names afterwards.
-        const displayQuestion = question ||
-          imageAttachments.map((image) => image.name).join('、')
-        setTurns((current) => beginAssistantTurn(appendUserTurn(current, displayQuestion), turnId))
+        // Image-only sends keep an empty bubble body; the attachment names are
+        // their own display field, exactly like the native transcript.
+        const displayQuestion = question
+        const attachmentNames = imageAttachments.map((image) => image.name)
+        setTurns((current) => beginAssistantTurn(
+          appendUserTurn(current, displayQuestion, attachmentNames),
+          turnId,
+          // Until the native `started` event arrives the store still holds the
+          // previous answer; the placeholder must not render it under the new
+          // question (that duplicate used to grow and then collapse the page).
+          true
+        ))
       }
       const result = await window.textLens.continueAction(sessionId, question, imageAttachments)
       if (!result.accepted) {
@@ -979,7 +1032,13 @@ function ResultSessionApp({
         }
         return
       }
-      const pending = { question, requestId: result.requestId ?? null }
+      const pending = {
+        question,
+        requestId: result.requestId ?? null,
+        // Clearing the chips is only safe because these drafts survive here:
+        // a preparation or network failure puts them back.
+        attachments
+      }
       pendingFollowUp.current = pending
       trackAcceptedRequest(result.requestId)
       setFollowUpQuestion('')
@@ -1217,6 +1276,9 @@ function ResultSessionApp({
     const question = preparationFailure.question ?? pending?.question
     if (question) setFollowUpQuestion((current) => current || question)
     if (pending && (!pending.requestId || pending.requestId === preparationFailure.requestId)) {
+      // The chips were cleared on acceptance; preparation can fail later
+      // (caps, routing, keys), so give the images back too.
+      restorePendingAttachments(pending)
       pendingFollowUp.current = null
     }
     if (isAsk) {
@@ -1226,7 +1288,7 @@ function ResultSessionApp({
         latest.requestId, latest.contentScalarCount
       ))
     }
-  }, [isAsk, preparationFailure, rollbackFailedTranslation])
+  }, [isAsk, preparationFailure, restorePendingAttachments, rollbackFailedTranslation])
 
   useEffect(() => {
     if (!isAsk || askOriginalDefaulted.current) return
@@ -1750,7 +1812,7 @@ function ResultSessionApp({
         scrollRef={contentRef}
         observedRef={contentInnerRef}
         resetKey={requestId}
-        status={status}
+        hasConversationTurns={turns.length > 0}
         onPointerUp={showSelectionToolbar}
       >
         {({ hasContent, hasThinking }) => (
@@ -1808,12 +1870,24 @@ function ResultSessionApp({
                     data-role={turn.role}
                   >
                     {turn.role === 'user' ? (
-                      <div className="result-turn__content">{turn.content}</div>
+                      <div className="result-turn__content">
+                        {turn.content}
+                        {turn.attachments && turn.attachments.length > 0 && (
+                          <div className="result-turn__attachments">
+                            {turn.attachments.join('、')}
+                          </div>
+                        )}
+                      </div>
                     ) : (
                       <>
                         {/* CoT attaches to the latest assistant bubble (Cherry-style). */}
                         {isLatestAssistant && <ThinkingPanel />}
-                        {turn.content || (isLatestAssistant && turn.streaming) ? (
+                        {turn.awaitingStart ? (
+                          <div className="result-turn__waiting">
+                            <LoaderCircle className="result-spin" size={16} />
+                            <span>正在等待模型响应…</span>
+                          </div>
+                        ) : turn.content || (isLatestAssistant && turn.streaming) ? (
                           <article className="markdown-body result-turn__content">
                             {isLatestAssistant && turn.streaming ? (
                               <LiveAssistantTurnOutput
@@ -1948,7 +2022,11 @@ function ResultSessionApp({
                   const files = Array.from(event.clipboardData?.files ?? [])
                   if (!files.some((file) => file.type.startsWith('image/'))) return
                   event.preventDefault()
-                  void addPastedImages(files)
+                  // A rejected decode batch must not surface as an unhandled
+                  // rejection with no feedback.
+                  void addPastedImages(files).catch((error) => {
+                    setCommandMessage(getErrorMessage(error, '无法读取粘贴的图片'))
+                  })
                 }}
                 onCompositionStart={() => { followUpComposing.current = true }}
                 onCompositionEnd={() => { followUpComposing.current = false }}

@@ -4,6 +4,8 @@ import type { ChatImageAttachment } from '../../shared'
 export const MAX_ATTACHMENTS = 4
 /** Long edge of the compressed image, the usual sweet spot for vision models. */
 export const MAX_IMAGE_EDGE = 1568
+/** Refuse absurd source dimensions before allocating a canvas for them. */
+const MAX_SOURCE_PIXELS = 40_000_000
 const JPEG_QUALITY = 0.85
 
 export interface AttachmentDraft {
@@ -26,29 +28,41 @@ export async function prepareImageAttachment(
   if (!file.type.startsWith('image/')) return null
   const bitmap = await loadBitmap(file)
   if (!bitmap) return null
-  const scale = Math.min(1, MAX_IMAGE_EDGE / Math.max(bitmap.width, bitmap.height))
-  const width = Math.max(1, Math.round(bitmap.width * scale))
-  const height = Math.max(1, Math.round(bitmap.height * scale))
-  const canvas = document.createElement('canvas')
-  canvas.width = width
-  canvas.height = height
-  const context = canvas.getContext('2d')
-  if (!context) return null
-  // JPEG has no alpha channel; paint white first so a transparent screenshot
-  // does not turn black.
-  context.fillStyle = '#ffffff'
-  context.fillRect(0, 0, width, height)
-  context.drawImage(bitmap, 0, 0, width, height)
-  const dataUrl = canvas.toDataURL('image/jpeg', JPEG_QUALITY)
-  const comma = dataUrl.indexOf(',')
-  if (comma < 0) return null
-  const data = dataUrl.slice(comma + 1)
-  if (!data) return null
-  return {
-    attachment: { name, mediaType: 'image/jpeg', data },
-    width,
-    height,
-    bytes: Math.round((data.length * 3) / 4)
+  try {
+    // An SVG without intrinsic size decodes to 0×0; drawImage would throw and
+    // abort the whole paste batch.
+    if (!bitmap.width || !bitmap.height) return null
+    if (bitmap.width * bitmap.height > MAX_SOURCE_PIXELS) return null
+    const scale = Math.min(1, MAX_IMAGE_EDGE / Math.max(bitmap.width, bitmap.height))
+    const width = Math.max(1, Math.round(bitmap.width * scale))
+    const height = Math.max(1, Math.round(bitmap.height * scale))
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    const context = canvas.getContext('2d')
+    if (!context) return null
+    // JPEG has no alpha channel; paint white first so a transparent screenshot
+    // does not turn black.
+    context.fillStyle = '#ffffff'
+    context.fillRect(0, 0, width, height)
+    context.drawImage(bitmap, 0, 0, width, height)
+    const dataUrl = canvas.toDataURL('image/jpeg', JPEG_QUALITY)
+    const comma = dataUrl.indexOf(',')
+    if (comma < 0) return null
+    const data = dataUrl.slice(comma + 1)
+    if (!data) return null
+    return {
+      attachment: { name, mediaType: 'image/jpeg', data },
+      width,
+      height,
+      bytes: Math.round((data.length * 3) / 4)
+    }
+  } catch {
+    // A decode/encode failure must not reject the caller's batch.
+    return null
+  } finally {
+    // Keep the full-resolution bitmap alive only as long as this call.
+    if (typeof ImageBitmap !== 'undefined' && bitmap instanceof ImageBitmap) bitmap.close()
   }
 }
 

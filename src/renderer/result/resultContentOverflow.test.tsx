@@ -33,22 +33,6 @@ afterEach(() => {
 })
 
 describe('result content overflow', () => {
-  it('does not enable scrolling while waiting for the first model content', () => {
-    const scroller = document.createElement('div')
-    const inner = document.createElement('div')
-    setGeometry(scroller, 300, 900)
-    const scrollRef = createRef<HTMLDivElement>()
-    const observedRef = createRef<HTMLDivElement>()
-    scrollRef.current = scroller
-    observedRef.current = inner
-
-    const { result } = renderHook(() => (
-      useResultContentOverflow(scrollRef, observedRef, false)
-    ))
-
-    expect(result.current).toEqual({ isOverflowing: false, trackMarginPx: 0 })
-  })
-
   it('keeps scrolling disabled for short content', () => {
     const scroller = document.createElement('div')
     const inner = document.createElement('div')
@@ -60,7 +44,7 @@ describe('result content overflow', () => {
     observedRef.current = inner
 
     const { result } = renderHook(() => (
-      useResultContentOverflow(scrollRef, observedRef, true)
+      useResultContentOverflow(scrollRef, observedRef)
     ))
 
     expect(result.current).toEqual({ isOverflowing: false, trackMarginPx: 0 })
@@ -85,7 +69,7 @@ describe('result content overflow', () => {
     scrollRef.current = scroller
     observedRef.current = document.createElement('div')
 
-    renderHook(() => useResultContentOverflow(scrollRef, observedRef, true))
+    renderHook(() => useResultContentOverflow(scrollRef, observedRef))
     expect(geometryReads).toBe(0)
 
     await act(async () => {
@@ -105,7 +89,7 @@ describe('result content overflow', () => {
     observedRef.current = inner
 
     const { result } = renderHook(() => (
-      useResultContentOverflow(scrollRef, observedRef, true)
+      useResultContentOverflow(scrollRef, observedRef)
     ))
     expect(result.current.isOverflowing).toBe(false)
 
@@ -118,6 +102,26 @@ describe('result content overflow', () => {
     expect(result.current).toEqual({ isOverflowing: true, trackMarginPx: 80 })
   })
 
+  it('never rewrites the scroll position while measuring', async () => {
+    // A follow-up request briefly reports no current content while its first
+    // token is pending. Measurement must not yank the reader back to the top.
+    const scroller = document.createElement('div')
+    const inner = document.createElement('div')
+    setGeometry(scroller, 320, 700)
+    scroller.scrollTop = 480
+    const scrollRef = createRef<HTMLDivElement>()
+    const observedRef = createRef<HTMLDivElement>()
+    scrollRef.current = scroller
+    observedRef.current = inner
+
+    renderHook(() => useResultContentOverflow(scrollRef, observedRef))
+    await act(async () => {
+      await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()))
+    })
+
+    expect(scroller.scrollTop).toBe(480)
+  })
+
   it('never leaves more than half of an odd-height viewport for the track', async () => {
     const scroller = document.createElement('div')
     const inner = document.createElement('div')
@@ -128,7 +132,7 @@ describe('result content overflow', () => {
     observedRef.current = inner
 
     const { result } = renderHook(() => (
-      useResultContentOverflow(scrollRef, observedRef, true)
+      useResultContentOverflow(scrollRef, observedRef)
     ))
 
     await act(async () => {

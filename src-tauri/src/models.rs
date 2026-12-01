@@ -1061,6 +1061,11 @@ pub struct TranscriptTurn {
     pub id: String,
     pub role: TranscriptRole,
     pub content: String,
+    /// Names of image attachments on this turn. Pixels never enter the
+    /// transcript; names are rendered as a separate styled line rather than
+    /// concatenated into `content`, which would colour them as body text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
     pub streaming: bool,
     pub scalar_count: u64,
 }

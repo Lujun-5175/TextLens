@@ -32,6 +32,20 @@ describe('conversationTranscript', () => {
     expect(appendUserTurn([], '   ')).toEqual([])
   })
 
+  it('keeps image-only turns and labels their attachments', () => {
+    const turns = appendUserTurn([], '  ', ['截图 1', '截图 2'])
+    expect(turns).toEqual([
+      {
+        id: expect.any(String),
+        role: 'user',
+        content: '',
+        attachments: ['截图 1', '截图 2'],
+        streaming: false
+      }
+    ])
+    expect(appendUserTurn([], '', [])).toEqual([])
+  })
+
   it('detects ask action kind', () => {
     expect(isAskAction('ask')).toBe(true)
     expect(isAskAction('translate')).toBe(false)
@@ -47,11 +61,12 @@ describe('conversationTranscript', () => {
     const turns: TranscriptTurn[] = [
       { id: 'u1', role: 'user', content: '第一问', streaming: false },
       { id: 'a1', role: 'assistant', content: '第一答', streaming: false },
-      { id: 'u2', role: 'user', content: '第二问', streaming: false },
+      { id: 'u2', role: 'user', content: '第二问', attachments: ['截图 1'], streaming: false },
+      { id: 'u3', role: 'user', content: '', attachments: ['截图 2'], streaming: false },
       { id: 'a2', role: 'assistant', content: '   ', streaming: true }
     ]
     expect(transcriptToPlainText(turns)).toBe(
-      '你：\n第一问\n\nAI：\n第一答\n\n你：\n第二问'
+      '你：\n第一问\n\nAI：\n第一答\n\n你：\n第二问\n（图片：截图 1）\n\n你：\n（图片：截图 2）'
     )
     expect(transcriptToPlainText([])).toBe('')
   })

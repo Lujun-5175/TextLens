@@ -54,6 +54,18 @@ describe('prepareImageAttachment', () => {
     expect(draft?.height).toBe(64)
   })
 
+  it('rejects a zero-dimension bitmap instead of throwing', async () => {
+    stubCanvas()
+    vi.stubGlobal('createImageBitmap', vi.fn(async () => ({ width: 0, height: 0 })))
+
+    const draft = await prepareImageAttachment(
+      new File(['x'], 'empty.svg', { type: 'image/svg+xml' }),
+      '截图 3'
+    )
+
+    expect(draft).toBeNull()
+  })
+
   it('ignores non-image files and unreadable data', async () => {
     stubCanvas()
     vi.stubGlobal('createImageBitmap', vi.fn(async () => ({ width: 10, height: 10 })))

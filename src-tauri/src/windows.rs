@@ -17,6 +17,9 @@ use tauri::{LogicalPosition, LogicalSize};
 #[cfg(target_os = "windows")]
 use tauri::{PhysicalPosition, PhysicalSize};
 
+#[cfg(target_os = "windows")]
+use crate::ball::BALL_MENU_LABEL;
+
 const TOOLBAR_LABEL: &str = "selection-toolbar";
 pub const TOOLBAR_POINTER_EVENT: &str = "textlens:toolbar-pointer";
 #[cfg(target_os = "windows")]
@@ -2577,20 +2580,21 @@ fn result_foreground_scope(app: &AppHandle, window: &WebviewWindow) -> ResultFor
         candidate = owner;
     }
 
-    // The selection toolbar is a separate no-activate top-level webview. On
-    // some WebView2 builds clicking it briefly makes that window foreground;
-    // it is still an internal continuation of a result-window selection and
-    // must not trigger the source result's blur-close before run_action reads
-    // the selection.
-    let toolbar_match = app
-        .get_webview_window(TOOLBAR_LABEL)
-        .and_then(|toolbar| toolbar.hwnd().ok())
-        .is_some_and(|toolbar_hwnd| {
-            foreground == toolbar_hwnd
-                || unsafe { IsChild(toolbar_hwnd, foreground).as_bool() }
-                || unsafe { GetAncestor(foreground, GA_ROOT) } == toolbar_hwnd
-                || unsafe { GetAncestor(foreground, GA_ROOTOWNER) } == toolbar_hwnd
-        });
+    // The selection toolbar and the orb's settings panel are separate
+    // top-level webviews. On some WebView2 builds clicking either briefly makes
+    // it foreground; both are internal continuations of the app and must not
+    // trigger a result window's blur-close (the panel may be opened while an
+    // answer is on screen, and it takes focus on purpose).
+    let toolbar_match = [TOOLBAR_LABEL, BALL_MENU_LABEL].iter().any(|label| {
+        app.get_webview_window(label)
+            .and_then(|window| window.hwnd().ok())
+            .is_some_and(|hwnd| {
+                foreground == hwnd
+                    || unsafe { IsChild(hwnd, foreground).as_bool() }
+                    || unsafe { GetAncestor(foreground, GA_ROOT) } == hwnd
+                    || unsafe { GetAncestor(foreground, GA_ROOTOWNER) } == hwnd
+            })
+    });
 
     classify_result_foreground(
         true,

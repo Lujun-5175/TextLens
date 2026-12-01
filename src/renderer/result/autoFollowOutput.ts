@@ -9,9 +9,15 @@ export function isNearScrollBottom(element: HTMLElement): boolean {
 export function useAutoFollowOutput(
   scrollRef: RefObject<HTMLDivElement | null>,
   observedRef: RefObject<HTMLDivElement | null>,
-  resetKey: string | null
+  resetKey: string | null = null
 ): (event: UIEvent<HTMLDivElement>) => void {
   const followingRef = useRef(true)
+  // Where our own follow write left the scroller. A scroll event at or below
+  // this position is content growth, not the reader moving away: the geometry
+  // at event time can already include a grown answer, which used to look like
+  // "scrolled up" and silently disabled following for the rest of the window.
+  const followedPositionRef = useRef<number | null>(null)
+  const lastResetKeyRef = useRef(resetKey)
   const frameRef = useRef<number | null>(null)
 
   const scrollToBottom = useCallback((): void => {
@@ -23,29 +29,53 @@ export function useAutoFollowOutput(
         const bottom = Math.max(0, element.scrollHeight - element.clientHeight)
         // Wrapped lines can notify repeatedly without changing scroll position.
         // Avoid redundant scroll writes and the resulting scroll events/layout.
-        if (Math.abs(element.scrollTop - bottom) > 1) element.scrollTop = bottom
+        if (Math.abs(element.scrollTop - bottom) > 1) {
+          element.scrollTop = bottom
+          followedPositionRef.current = bottom
+        }
       }
     })
   }, [scrollRef])
 
   useEffect(() => {
-    followingRef.current = true
-    scrollToBottom()
-  }, [resetKey, scrollToBottom])
+    // A new request must not yank a reader who scrolled up, but it re-arms a
+    // follow state that was lost to a false negative while they were reading
+    // at the bottom. This only updates intent; it never moves the viewport.
+    // Mount is excluded: a restored conversation can already be tall before
+    // its first paint, and it should open at the bottom.
+    if (lastResetKeyRef.current === resetKey) return
+    lastResetKeyRef.current = resetKey
+    const element = scrollRef.current
+    if (!element) return
+    followingRef.current = isNearScrollBottom(element)
+    followedPositionRef.current = null
+  }, [resetKey, scrollRef])
 
   useEffect(() => {
     const observed = observedRef.current
-    if (!observed || typeof ResizeObserver !== 'function') return
+    const scroll = scrollRef.current
+    if (typeof ResizeObserver !== 'function') return
     const observer = new ResizeObserver(scrollToBottom)
-    observer.observe(observed)
+    if (observed) observer.observe(observed)
+    // The composer grows and shrinks the viewport without changing the inner
+    // height; follow that too so "at the bottom" stays true.
+    if (scroll && scroll !== observed) observer.observe(scroll)
     return () => observer.disconnect()
-  }, [observedRef, scrollToBottom])
+  }, [observedRef, scrollRef, scrollToBottom])
 
   useEffect(() => () => {
     if (frameRef.current !== null) window.cancelAnimationFrame(frameRef.current)
   }, [])
 
   return useCallback((event: UIEvent<HTMLDivElement>): void => {
-    followingRef.current = isNearScrollBottom(event.currentTarget)
+    const element = event.currentTarget
+    const followed = followedPositionRef.current
+    if (followed !== null && element.scrollTop >= followed - 1) {
+      // At or below where we last left it: our write or content growth. Keep
+      // following even if the answer has grown past the old bottom.
+      followingRef.current = true
+      return
+    }
+    followingRef.current = isNearScrollBottom(element)
   }, [])
 }

@@ -4072,7 +4072,14 @@ fn record_request_log(
     // The first ready handshake happens while the request is still running; the
     // terminal one reuses the same request id. Claiming before this check would
     // consume the slot and drop the only line worth writing.
-    if matches!(begin.snapshot.status, ActionSnapshotStatus::Running) {
+    //
+    // An Ask window opens on a synthetic Completed snapshot with a request id
+    // but no request behind it (generation 0, no events). A real terminal
+    // request has emitted at least its `started` event; without that witness,
+    // do not audit a request the user never sent.
+    if matches!(begin.snapshot.status, ActionSnapshotStatus::Running)
+        || begin.snapshot.last_sequence == EventSequence::NONE
+    {
         return;
     }
     let (claimed, sent_characters) = {
