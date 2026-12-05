@@ -61,6 +61,10 @@ pub(crate) fn endpoint(provider: &ProviderConfig, model: &str) -> Result<String,
 
 pub(crate) fn models_endpoint(provider: &ProviderConfig) -> Result<String, String> {
     let base = provider.base_url.trim_end_matches('/');
+    // OpenCode Go exposes one catalog for every protocol shape.
+    if let Some(url) = opencode_go_models_endpoint(base) {
+        return Ok(url);
+    }
     match provider.protocol {
         ProviderProtocol::OpenAiChat | ProviderProtocol::OpenAiResponses => {
             Ok(format!("{base}/models"))
@@ -78,6 +82,39 @@ pub(crate) fn models_endpoint(provider: &ProviderConfig) -> Result<String, Strin
             Ok(url.into())
         }
     }
+}
+
+/// OpenCode Go routes models by conversation and rejects them without a stable
+/// session id; the paid Console endpoint ignores the header, so it is scoped to
+/// the Go base URL only.
+pub(crate) fn is_opencode_go_base(base_url: &str) -> bool {
+    Url::parse(base_url).ok().is_some_and(|url| {
+        url.host_str() == Some("opencode.ai")
+            && (url.path() == "/inference/go" || url.path().starts_with("/inference/go/"))
+    })
+}
+
+pub(crate) fn apply_opencode_session(
+    builder: RequestBuilder,
+    provider: &ProviderConfig,
+    session_id: &str,
+) -> RequestBuilder {
+    if session_id.is_empty() || !is_opencode_go_base(&provider.base_url) {
+        return builder;
+    }
+    builder.header("x-opencode-session", session_id)
+}
+
+fn opencode_go_models_endpoint(base: &str) -> Option<String> {
+    let mut url = Url::parse(base).ok()?;
+    if !is_opencode_go_base(base) {
+        return None;
+    }
+    // The catalog lives above the protocol prefix:
+    // /inference/go/openai/v1 -> /inference/go/v1/models
+    url.set_path("/inference/go/v1/models");
+    url.set_query(None);
+    Some(url.into())
 }
 
 fn gemini_url(base: &str, model: &str, stream: bool) -> Result<String, String> {
@@ -401,6 +438,26 @@ pub(crate) fn parse_models(
     Ok(models)
 }
 
+/// Parse a fetched model catalog. OpenCode Go's list also carries decision and
+/// embedding models that this text pipeline cannot use, so drop them before
+/// the shared parser runs.
+pub(crate) fn parse_models_for(
+    provider: &ProviderConfig,
+    payload: &Value,
+) -> Result<Vec<ProviderModel>, String> {
+    if !is_opencode_go_base(&provider.base_url) {
+        return parse_models(provider.protocol, payload);
+    }
+    let mut filtered = payload.clone();
+    if let Some(items) = filtered.get_mut("data").and_then(Value::as_array_mut) {
+        items.retain(|item| match item.get("type").and_then(Value::as_str) {
+            None => true,
+            Some(kind) => kind == "chat",
+        });
+    }
+    parse_models(provider.protocol, &filtered)
+}
+
 fn default_thinking_level(levels: &[ThinkingLevel]) -> Option<ThinkingLevel> {
     levels
         .contains(&ThinkingLevel::Medium)
@@ -601,6 +658,69 @@ mod tests {
             )
             .unwrap(),
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+        );
+    }
+
+    #[test]
+    fn opencode_go_paths_and_catalog_are_scoped_to_the_go_base() {
+        assert!(is_opencode_go_base(
+            "https://opencode.ai/inference/go/openai/v1"
+        ));
+        assert!(is_opencode_go_base(
+            "https://opencode.ai/inference/go/anthropic/v1"
+        ));
+        assert!(!is_opencode_go_base(
+            "https://opencode.ai/inference/openai/v1"
+        ));
+        assert!(!is_opencode_go_base(
+            "https://example.com/inference/go/openai/v1"
+        ));
+
+        // The Go catalog hangs off /inference/go, not the protocol prefix.
+        assert_eq!(
+            models_endpoint(&provider(
+                ProviderProtocol::OpenAiResponses,
+                "https://opencode.ai/inference/go/openai/v1"
+            ))
+            .unwrap(),
+            "https://opencode.ai/inference/go/v1/models"
+        );
+        // Every protocol shape on that base resolves to the same catalog.
+        assert_eq!(
+            models_endpoint(&provider(
+                ProviderProtocol::AnthropicMessages,
+                "https://opencode.ai/inference/go/anthropic/v1"
+            ))
+            .unwrap(),
+            "https://opencode.ai/inference/go/v1/models"
+        );
+    }
+
+    #[test]
+    fn opencode_go_catalog_keeps_only_chat_models() {
+        let payload = serde_json::json!({
+            "object": "list",
+            "data": [
+                { "id": "kimi-k3", "type": "chat", "name": "Kimi K3" },
+                { "id": "text-embedding-3-small", "type": "embedding", "name": "Embedding" },
+                { "id": "jev-1.14", "type": "decision", "name": "JEV" },
+                { "id": "legacy-model", "name": "Legacy" }
+            ]
+        });
+        let parsed = parse_models_for(
+            &provider(
+                ProviderProtocol::OpenAiResponses,
+                "https://opencode.ai/inference/go/openai/v1",
+            ),
+            &payload,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["kimi-k3", "legacy-model"]
         );
     }
 

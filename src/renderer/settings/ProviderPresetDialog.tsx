@@ -1,7 +1,11 @@
 import type { JSX } from 'react'
 import { X } from 'lucide-react'
 
-import { PROVIDER_PRESETS, type ProviderPreset } from '../../shared/providers'
+import {
+  CUSTOM_PROVIDER_PRESET_ID,
+  PROVIDER_PRESETS,
+  type ProviderPreset
+} from '../../shared/providers'
 import { Dialog } from '../components/Dialog'
 
 interface ProviderPresetDialogProps {
@@ -31,13 +35,17 @@ export function ProviderPresetDialog({ onSelect, onCancel }: ProviderPresetDialo
         {PROVIDER_PRESETS.map((preset) => (
           <button
             key={preset.id}
-            className="provider-preset"
+            className={`provider-preset${preset.id === CUSTOM_PROVIDER_PRESET_ID ? ' provider-preset--custom' : ''}`}
             type="button"
             onClick={() => onSelect(preset)}
           >
             <span className="provider-preset__name">{preset.name}</span>
             <span className="provider-preset__hint">{preset.hint}</span>
-            <span className="provider-preset__url">{preset.baseUrl}</span>
+            {/* Long bases (OpenCode Go) stay on one line; the title keeps the
+                full value discoverable. */}
+            <span className="provider-preset__url" title={preset.baseUrl}>
+              {preset.baseUrl}
+            </span>
           </button>
         ))}
       </div>

@@ -1024,6 +1024,28 @@ impl SessionTable {
         })
     }
 
+    /// Read-only snapshot for teardown logging. Unlike `begin_ready` this does
+    /// not consume a handshake: the renderer that would have done so may
+    /// already be gone.
+    pub(super) fn log_snapshot(
+        &self,
+        session_id: &str,
+    ) -> Option<(ActionSnapshot, Option<TokenUsage>)> {
+        let Some(SessionEntry::Open(state)) = self.entries.get(session_id) else {
+            return None;
+        };
+        let snapshot = state.snapshot.clone();
+        let usage = state
+            .usage
+            .as_ref()
+            .filter(|usage| {
+                usage.request_id == snapshot.request_id
+                    && usage.request_generation == snapshot.request_generation
+            })
+            .map(|usage| usage.usage);
+        Some((snapshot, usage))
+    }
+
     pub(super) fn begin_ready(
         &mut self,
         session_id: &str,

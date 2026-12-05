@@ -2135,8 +2135,12 @@ textarea.control::-webkit-scrollbar-thumb:hover,
 }
 
 .provider-preset {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 4px;
+  /* Uniform cards: hints are capped at two lines and URLs at one, so a long
+     base (OpenCode Go) no longer makes its whole row taller. */
+  min-height: 112px;
   padding: 12px 14px;
   text-align: left;
   border: 1px solid var(--border);
@@ -2145,6 +2149,12 @@ textarea.control::-webkit-scrollbar-thumb:hover,
   color: inherit;
   cursor: pointer;
   transition: border-color 120ms ease, background 120ms ease;
+}
+
+.provider-preset--custom {
+  /* The odd seventh option owns the last row instead of leaving a hole. */
+  grid-column: 1 / -1;
+  min-height: 0;
 }
 
 .provider-preset:hover,
@@ -2158,16 +2168,23 @@ textarea.control::-webkit-scrollbar-thumb:hover,
 }
 
 .provider-preset__hint {
+  display: -webkit-box;
+  overflow: hidden;
   color: var(--text-secondary);
   font-size: var(--text-sm);
   line-height: 1.45;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 
 .provider-preset__url {
+  overflow: hidden;
+  margin-top: auto;
   color: var(--text-tertiary);
   font-size: var(--text-xs);
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .provider-preset-dialog__actions {

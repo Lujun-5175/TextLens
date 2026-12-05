@@ -28,7 +28,14 @@ describe('provider presets', () => {
   it('detects vendors whose key prefix is unambiguous', () => {
     expect(detectProviderPreset('sk-ant-api03-xyz')?.id).toBe('anthropic')
     expect(detectProviderPreset('sk-or-v1-xyz')?.id).toBe('openrouter')
+    expect(detectProviderPreset('oc_sk_abc')?.id).toBe('opencode-go')
     expect(detectProviderPreset('  sk-ant-padded  ')?.id).toBe('anthropic')
+  })
+
+  it('routes OpenCode Go through the Responses shape on its Go base', () => {
+    const preset = providerPresetById('opencode-go')
+    expect(preset?.protocol).toBe('openAiResponses')
+    expect(preset?.baseUrl).toBe('https://opencode.ai/inference/go/openai/v1')
   })
 
   it('keeps the custom preset last and editable', () => {

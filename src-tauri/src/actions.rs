@@ -255,6 +255,14 @@ pub(crate) struct ActionBeginReady {
     pub usage: Option<TokenUsage>,
 }
 
+fn session_route_identity(context: &ActionSessionContext) -> SessionRouteIdentity {
+    SessionRouteIdentity {
+        provider_id: context.route.provider.id.clone(),
+        model_id: context.route.model.clone(),
+        thinking_mode: context.route.thinking.mode,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct PreparedSessionData {
     frozen_request: FrozenActionRequest,
@@ -707,11 +715,7 @@ impl ActionServiceState {
                 context.session_generation == begin.snapshot.session_generation
                     && context.request_generation == begin.snapshot.request_generation
             })
-            .map(|context| SessionRouteIdentity {
-                provider_id: context.route.provider.id.clone(),
-                model_id: context.route.model.clone(),
-                thinking_mode: context.route.thinking.mode,
-            });
+            .map(session_route_identity);
         Ok(ActionBeginReady {
             snapshot: begin.snapshot,
             ack: begin.ack,
@@ -977,6 +981,31 @@ impl ActionService {
             context.route.provider.id.clone(),
             context.route.model.clone(),
         ))
+    }
+
+    /// Everything the audit log needs about a session, read without consuming
+    /// a renderer handshake. Used when the result window is being torn down or
+    /// the app is quitting, so a request that was really sent still leaves a
+    /// terminal line even though no renderer remains to send one.
+    pub(crate) fn request_log_snapshot(
+        &self,
+        session_id: &str,
+    ) -> Option<(
+        ActionSnapshot,
+        Option<SessionRouteIdentity>,
+        Option<TokenUsage>,
+    )> {
+        let state = self.inner.state.lock();
+        let (snapshot, usage) = state.sessions.log_snapshot(session_id)?;
+        let route = state
+            .contexts
+            .get(session_id)
+            .filter(|context| {
+                context.session_generation == snapshot.session_generation
+                    && context.request_generation == snapshot.request_generation
+            })
+            .map(session_route_identity);
+        Some((snapshot, route, usage))
     }
 
     pub fn continue_with_question<R: Runtime + 'static>(
@@ -1627,15 +1656,19 @@ impl ActionService {
             .trace
             .lock()
             .mark(TransportMarker::RequestSend, tokio::time::Instant::now());
-        let send = protocols::apply_auth(
-            self.inner
-                .client
-                .post(endpoint)
-                .header(header::ACCEPT, "text/event-stream")
-                .header(header::ACCEPT_ENCODING, "identity")
-                .header(header::CACHE_CONTROL, "no-cache"),
-            provider.protocol,
-            &prepared.api_key,
+        let send = protocols::apply_opencode_session(
+            protocols::apply_auth(
+                self.inner
+                    .client
+                    .post(endpoint)
+                    .header(header::ACCEPT, "text/event-stream")
+                    .header(header::ACCEPT_ENCODING, "identity")
+                    .header(header::CACHE_CONTROL, "no-cache"),
+                provider.protocol,
+                &prepared.api_key,
+            ),
+            provider,
+            &prepared.ticket.session_id,
         )
         .json(body)
         .send();
@@ -1890,7 +1923,7 @@ impl ActionService {
             let payload: Value = serde_json::from_slice(&bytes).map_err(|_| {
                 RuntimeFailure::new("INVALID_RESPONSE", "模型列表响应格式无效", true)
             })?;
-            protocols::parse_models(protocol, &payload)
+            protocols::parse_models_for(&provider, &payload)
                 .map_err(|message| RuntimeFailure::new("INVALID_RESPONSE", message, true))
         };
         match tokio::time::timeout(CONNECTION_TIMEOUT, operation).await {
@@ -4716,6 +4749,22 @@ mod tests {
             "x".repeat(CONVERSATION_CONTEXT_LIMIT),
         )];
         assert!(build_follow_up_messages(&oversized_context, "more", &[]).is_err());
+    }
+
+    #[test]
+    fn request_log_snapshot_reads_a_finished_session_without_a_handshake() {
+        let service = completed_test_service("session", "answer");
+        let (snapshot, route, usage) = service.request_log_snapshot("session").expect("snapshot");
+        assert_eq!(
+            snapshot.status,
+            crate::models::ActionSnapshotStatus::Completed
+        );
+        assert_eq!(snapshot.content, "answer");
+        let route = route.expect("route identity");
+        assert!(!route.provider_id.is_empty());
+        assert!(!route.model_id.is_empty());
+        assert!(usage.is_none());
+        assert!(service.request_log_snapshot("missing").is_none());
     }
 
     #[test]

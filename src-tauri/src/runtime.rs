@@ -28,7 +28,7 @@ use uuid::Uuid;
 #[cfg(target_os = "windows")]
 use crate::models::ApplicationCloseBehavior;
 use crate::{
-    actions::{ActionBeginReady, ActionService, ActionServiceError},
+    actions::{ActionBeginReady, ActionService, ActionServiceError, SessionRouteIdentity},
     clipboard,
     models::{
         ActionKind, ActionNotice, ActionSnapshotStatus, ConnectionTestResult, CreateProviderInput,
@@ -1731,6 +1731,9 @@ impl RuntimeState {
             .cloned()
             .collect::<Vec<_>>();
         for session_id in &sessions {
+            // Quitting mid-stream: the windows are going away with the
+            // process, so this is the last chance to record the request.
+            record_native_terminal_request_log(app, self, session_id);
             let _ = self.actions.cancel(app, session_id);
         }
 
@@ -2072,6 +2075,9 @@ impl RuntimeState {
         );
         self.result_reveals.lock().remove(session_id);
         let prepared = self.actions.session_route(session_id).is_some();
+        // The renderer is about to disappear with the window; write the audit
+        // line natively while the session and its route still exist.
+        record_native_terminal_request_log(app, self, session_id);
         self.actions.clear_session(session_id);
         if let Some(meta) = self.result_sessions.lock().remove(session_id) {
             // Preserve the original selection's lease. This must not create a
@@ -4048,6 +4054,28 @@ mod request_log_status_tests {
             Some("cancelled")
         );
     }
+
+    #[test]
+    fn teardown_log_status_treats_a_running_request_as_cancelled() {
+        // Cleanup/shutdown cancel the request themselves; there is no later
+        // handshake to report it, so the native line must still say something.
+        assert_eq!(
+            native_request_log_status(ActionSnapshotStatus::Running),
+            "cancelled"
+        );
+        assert_eq!(
+            native_request_log_status(ActionSnapshotStatus::Completed),
+            "completed"
+        );
+        assert_eq!(
+            native_request_log_status(ActionSnapshotStatus::Error),
+            "failed"
+        );
+        assert_eq!(
+            native_request_log_status(ActionSnapshotStatus::Cancelled),
+            "cancelled"
+        );
+    }
 }
 
 /// Only a terminal request earns an audit line. `Running` also carries a
@@ -4095,6 +4123,76 @@ fn record_request_log(
     if !claimed {
         return;
     }
+    let Some(status) = request_log_status(begin.snapshot.status) else {
+        return;
+    };
+    append_request_log(
+        app,
+        state,
+        &begin.snapshot,
+        begin.route.as_ref(),
+        begin.usage,
+        sent_characters,
+        status,
+    );
+}
+
+/// Teardown path: the result renderer may already be gone, so no terminal
+/// handshake will ever arrive. A request that actually started still earns its
+/// line; one that is still running is being cancelled by this teardown.
+fn record_native_terminal_request_log(app: &AppHandle, state: &RuntimeState, session_id: &str) {
+    let Some((snapshot, route, usage)) = state.actions.request_log_snapshot(session_id) else {
+        return;
+    };
+    // Same two witnesses as the handshake path: nothing was sent without a
+    // `started` event, and a preparation failure never reached the provider.
+    if snapshot.last_sequence == EventSequence::NONE || snapshot.preparation_failure.is_some() {
+        return;
+    }
+    let (claimed, sent_characters) = {
+        let mut sessions = state.result_sessions.lock();
+        match sessions.get_mut(session_id) {
+            Some(meta) => (
+                meta.claim_request_log(&snapshot.request_id),
+                meta.selection.payload.text.chars().count() as u64,
+            ),
+            None => (false, 0),
+        }
+    };
+    if !claimed {
+        return;
+    }
+    append_request_log(
+        app,
+        state,
+        &snapshot,
+        route.as_ref(),
+        usage,
+        sent_characters,
+        native_request_log_status(snapshot.status),
+    );
+}
+
+/// A still-running request is cancelled by cleanup/shutdown itself, so its
+/// audit line says cancelled rather than inventing a success or failure.
+fn native_request_log_status(status: ActionSnapshotStatus) -> &'static str {
+    match status {
+        ActionSnapshotStatus::Running => "cancelled",
+        ActionSnapshotStatus::Completed => "completed",
+        ActionSnapshotStatus::Error => "failed",
+        ActionSnapshotStatus::Cancelled => "cancelled",
+    }
+}
+
+fn append_request_log(
+    app: &AppHandle,
+    state: &RuntimeState,
+    snapshot: &crate::models::ActionSnapshot,
+    route: Option<&SessionRouteIdentity>,
+    usage: Option<TokenUsage>,
+    sent_characters: u64,
+    status: &str,
+) {
     let Ok(config_dir) = app.path().app_config_dir() else {
         return;
     };
@@ -4102,10 +4200,10 @@ fn record_request_log(
     let action_name = settings
         .actions
         .iter()
-        .find(|action| action.id == begin.snapshot.action_id)
+        .find(|action| action.id == snapshot.action_id)
         .map(|action| action.name.clone())
         .unwrap_or_default();
-    let (provider_name, model_id, endpoint_host) = match begin.route.as_ref() {
+    let (provider_name, model_id, endpoint_host) = match route {
         Some(route) => {
             let provider = settings
                 .providers
@@ -4124,22 +4222,16 @@ fn record_request_log(
         }
         None => (String::new(), String::new(), String::new()),
     };
-    let Some(status) = request_log_status(begin.snapshot.status) else {
-        return;
-    };
-    // The size of the text the user sent; the answer length is a different
-    // number and does not belong under this name.
-    let character_count = sent_characters;
     let entry = crate::request_log::RequestLogEntry {
         created_at: crate::request_log::now_iso8601(),
         action_name,
         provider_name,
         model_id,
         endpoint_host,
-        character_count,
+        character_count: sent_characters,
         status: status.to_owned(),
-        error_code: begin.snapshot.error_code.clone(),
-        total_tokens: begin.usage.map(|usage| usage.total_tokens),
+        error_code: snapshot.error_code.clone(),
+        total_tokens: usage.map(|usage| usage.total_tokens),
     };
     crate::request_log::record(&crate::request_log::log_path(&config_dir), entry);
 }

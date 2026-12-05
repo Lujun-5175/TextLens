@@ -62,6 +62,14 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     hint: '聚合多家模型，模型名带厂商前缀'
   },
   {
+    id: 'opencode-go',
+    name: 'OpenCode Go',
+    protocol: 'openAiResponses',
+    baseUrl: 'https://opencode.ai/inference/go/openai/v1',
+    keyPrefix: 'oc_sk_',
+    hint: '订阅制开源模型网关，Responses 协议；模型列表可自动获取'
+  },
+  {
     id: CUSTOM_PROVIDER_PRESET_ID,
     name: '自定义',
     protocol: 'openAiChat',
