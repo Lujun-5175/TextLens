@@ -849,7 +849,10 @@ pub struct AppSettings {
     pub filter: ApplicationFilterSettings,
     #[serde(default)]
     pub selection_capture: SelectionCaptureSettings,
-    #[serde(default = "default_diagram_prompt")]
+    #[serde(
+        default = "default_diagram_prompt",
+        deserialize_with = "deserialize_diagram_prompt"
+    )]
     pub diagram_prompt: String,
     #[serde(default)]
     pub providers: Vec<ProviderConfig>,
@@ -873,7 +876,10 @@ pub struct PublicSettings {
     pub filter: ApplicationFilterSettings,
     #[serde(default)]
     pub selection_capture: SelectionCaptureSettings,
-    #[serde(default = "default_diagram_prompt")]
+    #[serde(
+        default = "default_diagram_prompt",
+        deserialize_with = "deserialize_diagram_prompt"
+    )]
     pub diagram_prompt: String,
     pub providers: Vec<PublicProviderConfig>,
     pub actions: Vec<ActionDefinition>,
@@ -1215,6 +1221,21 @@ pub struct SyncModelsResult {
 
 fn default_diagram_prompt() -> String {
     DEFAULT_DIAGRAM_PROMPT.to_owned()
+}
+
+/// `#[serde(default)]` only covers a missing field, not an explicit `null` or
+/// a non-string value written by a hand edit. Those should fall back to the
+/// default prompt instead of invalidating the entire settings file.
+fn deserialize_diagram_prompt<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(default_diagram_prompt))
 }
 
 impl Default for AppSettings {

@@ -655,6 +655,9 @@ describe('ResultApp window interactions', () => {
     await waitFor(() => expect(api.closeResult).toHaveBeenCalledWith('session-1'))
   })
 
+  // The lazy Markdown chunk can take longer than the default 5s when the
+  // whole parallel suite is competing for CPU; this is a load-sensitive
+  // integration check, not a product latency assertion.
   it('renders model output as Markdown inside the result window', async () => {
     const content = [
       '# Markdown 标题',
@@ -675,14 +678,14 @@ describe('ResultApp window interactions', () => {
     })
 
     expect(
-      await screen.findByRole('heading', { name: 'Markdown 标题', level: 1 }, { timeout: 5_000 })
+      await screen.findByRole('heading', { name: 'Markdown 标题', level: 1 }, { timeout: 15_000 })
     ).toBeInTheDocument()
     expect(screen.getAllByRole('listitem')).toHaveLength(2)
     expect(screen.getByText('引用内容').closest('blockquote')).toBeInTheDocument()
     // Syntax highlighting splits the fence into token spans, so the block text
     // is asserted on the <pre> instead of a single text node.
     expect(container.querySelector('pre')?.textContent).toContain('const answer = 42')
-  })
+  }, 20_000)
 
   it('keeps Markdown plain during streaming and renders it after completion', async () => {
     await renderResult({

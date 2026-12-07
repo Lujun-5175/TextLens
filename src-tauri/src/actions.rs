@@ -699,33 +699,42 @@ impl ActionServiceState {
         let keeps_content = matches!(&terminal, TerminalKind::Completed | TerminalKind::Cancelled);
         let transition = self.sessions.commit_terminal(ticket, terminal)?;
         if transition.result == TransitionResult::Applied && keeps_content {
-            let content = self
+            if let Some(content) = self
                 .sessions
                 .terminal_content_for(ticket)
-                .map(str::to_owned);
-            let context = self.contexts.get_mut(&ticket.session_id).filter(|context| {
-                context.session_generation == ticket.session_generation
-                    && context.request_generation == ticket.request_generation
-            });
-            // Both lookups are guaranteed by the Applied transition, but a
-            // logic bug must not panic inside a network task.
-            debug_assert!(content.is_some(), "Applied terminal keeps its snapshot");
-            debug_assert!(context.is_some(), "Running tickets keep their context");
-            if let (Some(content), Some(context)) = (content, context) {
-                // An empty Ask model switch commits a route, not a chat turn.
-                if context.last_messages.is_empty() {
-                    return Ok(transition);
-                }
-                // Stopping before the first token produces no assistant turn;
-                // the question goes back to the composer instead.
-                if !content.is_empty() || completed {
-                    let mut committed = context.last_messages.clone();
-                    committed.push(ChatMessage::assistant(content));
-                    context.committed_messages = committed;
-                }
+                .map(str::to_owned)
+            {
+                self.adopt_terminal_context(ticket, &content, completed);
             }
         }
         Ok(transition)
+    }
+
+    /// Appends a finished (or stopped) assistant answer to the conversation.
+    /// `cancel` bypasses the Running slot, so it calls this directly.
+    fn adopt_terminal_context(&mut self, ticket: &RequestTicket, content: &str, completed: bool) {
+        let context = self.contexts.get_mut(&ticket.session_id).filter(|context| {
+            context.session_generation == ticket.session_generation
+                && context.request_generation == ticket.request_generation
+        });
+        let Some(context) = context else {
+            return;
+        };
+        // An empty Ask model switch commits a route, not a chat turn.
+        if context.last_messages.is_empty() {
+            return;
+        }
+        // Stopping before the first token produces no assistant turn; the
+        // question goes back to the composer instead.
+        if !content.is_empty() || completed {
+            let mut committed = context.last_messages.clone();
+            committed.push(ChatMessage::assistant(content.to_owned()));
+            context.committed_messages = committed;
+        }
+    }
+
+    fn commit_cancelled_context(&mut self, ticket: &RequestTicket, content: &str) {
+        self.adopt_terminal_context(ticket, content, false);
     }
 
     fn begin_ready(
@@ -1100,10 +1109,13 @@ impl ActionService {
                     })?;
                 resolve_route(&settings, action, provider_id, model_id)
             })?;
-        let ask_system = if restored.ask_system.trim().is_empty() {
+        // Rebuild from current settings instead of reusing the saved seed:
+        // the action prompt and diagram rules may have changed since the
+        // conversation was stored, and the setting is advertised as global.
+        let ask_system = if restored.source_text.trim().is_empty() {
             build_blank_ask_seed_system(action, &settings)?
         } else {
-            restored.ask_system
+            build_ask_seed_system(action, &restored.source_text, &settings)?
         };
         let mut messages = Vec::with_capacity(restored.turns.len() + 1);
         messages.push(ChatMessage::system(ask_system.clone()));
@@ -1134,12 +1146,19 @@ impl ActionService {
             context.frozen_request.allow_empty_source = true;
             context.ask_system = Some(ask_system);
             context.route = route;
-            context.last_messages = messages.clone();
+            // A restored conversation used to put the display transcript in
+            // `last_messages`, so a model switch replayed a request ending
+            // with an assistant turn. Keep the request template ending at the
+            // last user turn; `committed_messages` remains the display/history
+            // copy.
+            let mut request_messages = messages.clone();
+            if request_messages.last().map(|message| message.role) == Some(ChatRole::Assistant) {
+                request_messages.pop();
+            }
+            let transcript = transcript_for_messages(&messages, &snapshot.session_id, "", 0, false);
+            context.last_messages = request_messages;
             context.committed_messages = messages;
-            (
-                build_session_transcript(context, &snapshot),
-                session_route_identity(context),
-            )
+            (transcript, session_route_identity(context))
         };
         if !state
             .sessions
@@ -1308,6 +1327,42 @@ impl ActionService {
         Ok((snapshot, Some(route_identity)))
     }
 
+    /// Replace the system seed in an open Ask conversation with one built
+    /// from the current action prompt, selection and diagram rules.
+    fn refresh_ask_seed(&self, session_id: &str) -> Result<(), ActionServiceError> {
+        let settings = self.inner.settings.get_settings();
+        let mut state = self.inner.state.lock();
+        let Some(context) = state.contexts.get_mut(session_id) else {
+            return Ok(());
+        };
+        if context.ask_system.is_none() {
+            return Ok(());
+        }
+        let action_id = context.frozen_request.action_id.clone();
+        let source = context.frozen_request.source_text.clone();
+        let action = prepared_action(&settings, &action_id)?;
+        if action.kind != ActionKind::Ask {
+            return Ok(());
+        }
+        let seed = if source.trim().is_empty() {
+            build_blank_ask_seed_system(action, &settings)?
+        } else {
+            build_ask_seed_system(action, &source, &settings)?
+        };
+        context.ask_system = Some(seed.clone());
+        if let Some(first) = context.committed_messages.first_mut() {
+            if first.role == ChatRole::System {
+                first.content = seed.clone();
+            }
+        }
+        if let Some(first) = context.last_messages.first_mut() {
+            if first.role == ChatRole::System {
+                first.content = seed;
+            }
+        }
+        Ok(())
+    }
+
     pub fn continue_with_question<R: Runtime + 'static>(
         &self,
         app: &AppHandle<R>,
@@ -1324,6 +1379,9 @@ impl ActionService {
         // a rejected send must not leave the session looking busy.
         let probe = ChatMessage::user_with_images(question.to_owned(), images.clone());
         validate_message_images(&probe)?;
+        // The diagram setting and action prompt are global; apply current
+        // values to the next turn of an already-open conversation too.
+        self.refresh_ask_seed(session_id)?;
         let action_reservation = self.inner.state.lock().reserve_continue(
             session_id,
             Uuid::new_v4().to_string(),
@@ -1345,11 +1403,18 @@ impl ActionService {
         let CancelTransition {
             cancellation,
             timer,
+            cancelled_context,
         } = transition;
         debug_assert!(matches!(
             timer,
             TimerDirective::None | TimerDirective::Cancel
         ));
+        if let Some(cancelled) = cancelled_context {
+            self.inner
+                .state
+                .lock()
+                .commit_cancelled_context(&cancelled.ticket, &cancelled.content);
+        }
         self.start_flusher_if_needed(app, session_id);
         if let Some(cancellation) = cancellation {
             cancellation.cancel();
@@ -3707,6 +3772,23 @@ mod tests {
             self.cancel_transition_for_test(session_id)
         }
 
+        /// The real `ActionService::cancel` also commits the visible partial
+        /// answer before clearing the slot; mirror that path without an
+        /// AppHandle/flusher.
+        fn cancel_with_context_for_test(
+            &self,
+            session_id: &str,
+        ) -> Result<CancelTransition, ActionServiceError> {
+            let transition = self.inner.state.lock().sessions.cancel(session_id)?;
+            if let Some(cancelled) = &transition.cancelled_context {
+                self.inner
+                    .state
+                    .lock()
+                    .commit_cancelled_context(&cancelled.ticket, &cancelled.content);
+            }
+            Ok(transition)
+        }
+
         fn close_locked_for_test(&self, session_id: &str) -> CloseTransition {
             let mut state = self.inner.state.lock();
             let transition = state.sessions.close(session_id);
@@ -4053,6 +4135,59 @@ mod tests {
         assert!(streamed.message.starts_with("Overloaded"));
         assert!(streamed.message.contains("错误码：overloaded_error"));
         assert!(streamed.retryable);
+    }
+
+    #[test]
+    fn edit_after_stop_returns_the_stopped_question() {
+        let (service, ask_id) = ask_service();
+        let committed = vec![
+            ChatMessage::system("ask seed".to_owned()),
+            ChatMessage::user("第一问".to_owned()),
+            ChatMessage::assistant("第一答".to_owned()),
+        ];
+        seed_ask_session(&service, "ask-edit-stop", &ask_id, "ask seed", committed);
+
+        let reservation = service
+            .inner
+            .state
+            .lock()
+            .reserve_continue(
+                "ask-edit-stop",
+                Uuid::new_v4().to_string(),
+                "第二问".to_owned(),
+                Vec::new(),
+                tokio::time::Instant::now(),
+            )
+            .unwrap();
+        let settings = service.inner.settings.get_settings();
+        let resolved = resolve_request_config(
+            &reservation.seed,
+            &settings,
+            &reservation.reservation.ticket,
+        )
+        .unwrap();
+        assert_eq!(
+            service
+                .commit_prepared_for_test(&reservation.reservation.ticket, resolved.session_data),
+            TransitionResult::Applied
+        );
+        service.submit_delta_for_test(&reservation.reservation.ticket, "半句回答");
+        service
+            .cancel_with_context_for_test("ask-edit-stop")
+            .unwrap();
+
+        let (_, _, question) = service
+            .retract_ask_question("ask-edit-stop")
+            .expect("stopped exchange is editable");
+        assert_eq!(question.content, "第二问");
+        assert_eq!(
+            service
+                .context_for_test("ask-edit-stop")
+                .unwrap()
+                .committed_messages
+                .len(),
+            3
+        );
     }
 
     #[test]
@@ -4919,11 +5054,7 @@ mod tests {
             TransitionResult::Applied
         );
         service.submit_delta_for_test(&reservation.reservation.ticket, "半句回答");
-        assert_eq!(
-            service
-                .commit_terminal_for_test(&reservation.reservation.ticket, TerminalKind::Cancelled),
-            TransitionResult::Applied
-        );
+        service.cancel_with_context_for_test("ask-stop").unwrap();
 
         let context = service.context_for_test("ask-stop").unwrap();
         assert_eq!(context.committed_messages.len(), 5);
@@ -5622,10 +5753,20 @@ mod tests {
 
         let context = service.context_for_test("restored").expect("context");
         assert_eq!(context.committed_messages.len(), 3);
-        assert_eq!(context.committed_messages[0].content, "历史系统提示");
+        assert!(context.committed_messages[0]
+            .content
+            .contains("原来的选中文本"));
         assert_eq!(context.committed_messages[1].content, "第一问");
         assert_eq!(context.committed_messages[2].content, "第一答");
-        assert_eq!(context.ask_system.as_deref(), Some("历史系统提示"));
+        // The display copy keeps the answer, but the retry template ends at
+        // the last user turn so a model switch re-answers it.
+        assert_eq!(context.last_messages.len(), 2);
+        assert_eq!(context.last_messages[1].role, ChatRole::User);
+        assert!(context
+            .ask_system
+            .as_deref()
+            .unwrap_or_default()
+            .contains("原来的选中文本"));
         assert!(context.frozen_request.allow_empty_source);
     }
 

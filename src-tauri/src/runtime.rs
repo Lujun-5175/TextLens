@@ -656,12 +656,18 @@ struct ResultSessionMeta {
     history_id: Option<String>,
     /// The conversation shown in this window was just deleted from the
     /// history store. Closing the window must not write it back; the next
-    /// accepted question clears this and starts a fresh record.
+    /// committed answer clears this and starts a fresh record.
     history_deleted: bool,
     /// The last question was just withdrawn for editing. Until the edited
-    /// question is really sent, closing the window leaves the stored
-    /// conversation untouched instead of saving the rewound state.
+    /// question actually produces a committed answer, closing the window
+    /// leaves the stored conversation untouched instead of saving the rewound
+    /// state.
     history_retracted: bool,
+    /// Committed message count at the retract/delete point. A save is allowed
+    /// only after a new assistant turn grows the conversation past this
+    /// baseline; mere acceptance of a request must not protect the old record
+    /// from a preparation failure, stop, or close.
+    history_baseline: Option<usize>,
 }
 
 impl ResultSessionMeta {
@@ -1986,6 +1992,7 @@ impl RuntimeState {
                 history_id: None,
                 history_deleted: false,
                 history_retracted: false,
+                history_baseline: None,
             },
         );
         let (reveal_sender, reveal_receiver) = oneshot::channel();
@@ -4024,19 +4031,28 @@ pub fn begin_result_ready(
 }
 
 #[tauri::command]
-pub fn list_ask_conversations(app: AppHandle) -> Vec<crate::ask_history::AskConversationSummary> {
-    let Ok(config_dir) = app.path().app_config_dir() else {
-        return Vec::new();
-    };
-    crate::ask_history::list(&crate::ask_history::store_root(&config_dir))
+pub fn list_ask_conversations(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<Vec<crate::ask_history::AskConversationSummary>, String> {
+    ensure_result_window(&window)?;
+    let config_dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|error| error.to_string())?;
+    Ok(crate::ask_history::list(&crate::ask_history::store_root(
+        &config_dir,
+    )))
 }
 
 #[tauri::command]
 pub fn delete_ask_conversation(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, RuntimeState>,
     id: String,
 ) -> Result<bool, String> {
+    ensure_result_window(&window)?;
     let config_dir = app
         .path()
         .app_config_dir()
@@ -4051,8 +4067,10 @@ pub fn delete_ask_conversation(
 #[tauri::command]
 pub fn clear_ask_conversations(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, RuntimeState>,
 ) -> Result<(), String> {
+    ensure_result_window(&window)?;
     let config_dir = app
         .path()
         .app_config_dir()
@@ -4067,7 +4085,12 @@ pub fn clear_ask_conversations(
 /// Exports one stored conversation as Markdown plus its images. Returns the
 /// folder written under Downloads/TextLens-ask-export.
 #[tauri::command]
-pub fn export_ask_conversation(app: AppHandle, id: String) -> Result<String, String> {
+pub fn export_ask_conversation(
+    app: AppHandle,
+    window: WebviewWindow,
+    id: String,
+) -> Result<String, String> {
+    ensure_result_window(&window)?;
     let config_dir = app
         .path()
         .app_config_dir()
@@ -4080,7 +4103,8 @@ pub fn export_ask_conversation(app: AppHandle, id: String) -> Result<String, Str
 
 /// Exports every live conversation, one folder each with an index.
 #[tauri::command]
-pub fn export_ask_conversations(app: AppHandle) -> Result<String, String> {
+pub fn export_ask_conversations(app: AppHandle, window: WebviewWindow) -> Result<String, String> {
+    ensure_result_window(&window)?;
     let config_dir = app
         .path()
         .app_config_dir()
@@ -4097,7 +4121,8 @@ pub fn export_ask_conversations(app: AppHandle) -> Result<String, String> {
 
 /// Opens the archive that holds conversations evicted by the history limit.
 #[tauri::command]
-pub fn open_ask_archive(app: AppHandle) -> Result<(), String> {
+pub fn open_ask_archive(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    ensure_result_window(&window)?;
     let config_dir = app
         .path()
         .app_config_dir()
@@ -4145,17 +4170,14 @@ fn detach_deleted_history(state: &RuntimeState, deleted_id: Option<&str>) {
             meta.history_request_id = None;
             meta.history_deleted = true;
             meta.history_retracted = false;
+            meta.history_baseline = Some(
+                state
+                    .actions
+                    .ask_conversation_snapshot(session_id)
+                    .map(|snapshot| snapshot.messages.len())
+                    .unwrap_or(0),
+            );
         }
-    }
-}
-
-/// The user sent a new question in a window whose conversation had been
-/// deleted: from now on it is a live conversation again and may be saved under
-/// the fresh id assigned when it was detached.
-fn mark_history_active(state: &RuntimeState, session_id: &str) {
-    if let Some(meta) = state.result_sessions.lock().get_mut(session_id) {
-        meta.history_deleted = false;
-        meta.history_retracted = false;
     }
 }
 
@@ -4331,8 +4353,16 @@ pub fn retract_ask_question(
             .get_mut(&session_id)
             .ok_or_else(|| "结果会话已结束".to_owned())?;
         // Closing the window now must keep the last saved conversation; the
-        // edited question is only a draft until it is sent.
+        // edited question is only a draft until it produces a committed
+        // answer. Record the post-retract message count as the baseline.
         meta.history_retracted = true;
+        meta.history_baseline = Some(
+            state
+                .actions
+                .ask_conversation_snapshot(&session_id)
+                .map(|snapshot| snapshot.messages.len())
+                .unwrap_or(0),
+        );
         meta.clone()
     };
     Ok(RetractedAskQuestion {
@@ -4461,7 +4491,7 @@ fn request_log_status(status: ActionSnapshotStatus) -> Option<&'static str> {
 /// from native messages each time, so restored windows update the original
 /// record instead of appending duplicates. No-op for non-Ask sessions.
 fn record_ask_history(app: &AppHandle, state: &RuntimeState, session_id: &str) {
-    let (history_id, deleted, retracted) = {
+    let (history_id, deleted, retracted, baseline) = {
         let sessions = state.result_sessions.lock();
         match sessions.get(session_id) {
             Some(meta) => (
@@ -4470,28 +4500,40 @@ fn record_ask_history(app: &AppHandle, state: &RuntimeState, session_id: &str) {
                     .unwrap_or_else(|| session_id.to_owned()),
                 meta.history_deleted,
                 meta.history_retracted,
+                meta.history_baseline,
             ),
             None => {
                 return;
             }
         }
     };
-    // The conversation shown in this window was deleted from the store, or
-    // its last question was withdrawn for editing. A close must not turn
-    // either transient state into a save; only a new accepted question
-    // restores normal saving.
-    if deleted || retracted {
-        return;
-    }
     let Some(snapshot) = state.actions.ask_conversation_snapshot(session_id) else {
         return;
     };
+    // The conversation shown in this window was deleted from the store, or
+    // its last question was withdrawn for editing. Closing the window must
+    // not turn either transient state into a save. Only a terminal that
+    // actually appended a new assistant turn moves the committed count past
+    // the retract/delete baseline and re-enables saving.
+    let resumed = deleted || retracted;
+    if resumed && snapshot.messages.len() <= baseline.unwrap_or(usize::MAX) {
+        return;
+    }
     let Ok(config_dir) = app.path().app_config_dir() else {
         return;
     };
+    // A deleted conversation starts a fresh record: do not resurrect the
+    // pre-delete turns under the new id. Retract keeps the earlier history and
+    // replaces only the withdrawn exchange, so it still saves the full thread.
+    let history_messages = if deleted {
+        let start = baseline.unwrap_or(0).min(snapshot.messages.len());
+        &snapshot.messages[start..]
+    } else {
+        &snapshot.messages
+    };
     let mut turns = Vec::new();
     let mut turn_images: Vec<Vec<crate::actions::ChatImage>> = Vec::new();
-    for message in &snapshot.messages {
+    for message in history_messages {
         match message.role {
             ChatRole::System => continue,
             ChatRole::User => {
@@ -4527,12 +4569,22 @@ fn record_ask_history(app: &AppHandle, state: &RuntimeState, session_id: &str) {
         source_text: snapshot.source_text,
         turns,
     };
-    if let Err(error) = crate::ask_history::save(
+    match crate::ask_history::save(
         &crate::ask_history::store_root(&config_dir),
         record,
         &turn_images,
     ) {
-        eprintln!("[ask-history] stage=save error={error}");
+        Ok(()) if resumed => {
+            // The replacement turn reached disk; the tombstone has done its
+            // job. A failed save keeps it set so a later teardown can retry.
+            if let Some(meta) = state.result_sessions.lock().get_mut(session_id) {
+                meta.history_deleted = false;
+                meta.history_retracted = false;
+                meta.history_baseline = None;
+            }
+        }
+        Ok(()) => {}
+        Err(error) => eprintln!("[ask-history] stage=save error={error}"),
     }
 }
 
@@ -5011,13 +5063,10 @@ pub fn retry_action(
         provider_id,
         model_id,
     ) {
-        Ok(request_id) => {
-            mark_history_active(&state, &session_id);
-            Ok(RunActionResult::accepted(
-                Some(session_id),
-                Some(request_id),
-            ))
-        }
+        Ok(request_id) => Ok(RunActionResult::accepted(
+            Some(session_id),
+            Some(request_id),
+        )),
         Err(error) => follow_up_error_result(error),
     }
 }
@@ -5041,13 +5090,10 @@ pub fn continue_action(
         &question,
         images.unwrap_or_default(),
     ) {
-        Ok(request_id) => {
-            mark_history_active(&state, &session_id);
-            Ok(RunActionResult::accepted(
-                Some(session_id),
-                Some(request_id),
-            ))
-        }
+        Ok(request_id) => Ok(RunActionResult::accepted(
+            Some(session_id),
+            Some(request_id),
+        )),
         Err(error) => follow_up_error_result(error),
     }
 }
@@ -5942,6 +5988,7 @@ mod tests {
             history_id: None,
             history_deleted: false,
             history_retracted: false,
+            history_baseline: None,
         }
     }
 

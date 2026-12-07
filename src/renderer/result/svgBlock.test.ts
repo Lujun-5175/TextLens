@@ -115,6 +115,111 @@ describe('renderSvgBlock', () => {
     expect(doc.querySelector('rect')?.getAttribute('fill')).toBe('#4b5563')
   })
 
+  it('removes external references written with a mixed-case xlink:HREF', () => {
+    const result = renderSvgBlock(
+      '<svg viewBox="0 0 10 10" xmlns:xlink="http://www.w3.org/1999/xlink">' +
+        '<linearGradient id="g" xlink:HREF="https://evil.example/a.svg#x"/>' +
+        '<rect width="5" height="5" fill="url(#g)"/>' +
+        '</svg>'
+    )
+    expect(result).not.toBeNull()
+    expect(result?.html).not.toContain('evil.example')
+    expect(result?.html).not.toMatch(/xlink:/i)
+  })
+
+  it('rewrites a mixed-case internal xlink:HREF to a prefixed href', () => {
+    const result = renderSvgBlock(
+      '<svg viewBox="0 0 10 10" xmlns:xlink="http://www.w3.org/1999/xlink">' +
+        '<linearGradient id="g" xlink:HREF="#g"/>' +
+        '<rect width="5" height="5" fill="url(#g)"/>' +
+        '</svg>'
+    )
+    expect(result).not.toBeNull()
+    expect(result?.html).toMatch(/href="#svg-[^"]+-g"/)
+    expect(result?.html).not.toMatch(/xlink:/i)
+  })
+
+  it('strips uppercase and CSS-escaped external url() forms', () => {
+    const upper = renderSvgBlock(
+      svg('<path d="M0 0L10 10" fill="URL(https://evil.example/p.svg#x)"/>')
+    )
+    expect(upper).not.toBeNull()
+    expect(upper?.html).not.toContain('evil.example')
+
+    const escaped = renderSvgBlock(
+      svg('<path d="M0 0L10 10" fill="\\75rl(https://evil.example/p.svg#x)"/>')
+    )
+    expect(escaped).not.toBeNull()
+    expect(escaped?.html).not.toContain('evil.example')
+  })
+
+  it('does not rewrite a bare hex fill that happens to match an id', () => {
+    const result = renderSvgBlock(
+      '<svg viewBox="0 0 10 10">' +
+        '<linearGradient id="abc"><stop offset="0" stop-color="#ffffff"/></linearGradient>' +
+        '<rect width="5" height="5" fill="#abc"/>' +
+        '</svg>'
+    )
+    expect(result).not.toBeNull()
+    const doc = new DOMParser().parseFromString(result!.html, 'image/svg+xml')
+    expect(doc.querySelector('rect')?.getAttribute('fill')).toBe('#abc')
+  })
+
+  it('falls back for a zero-size or non-numeric viewBox', () => {
+    expect(renderSvgBlock(svg('<text>x</text>', 'viewBox="0 0 0 0"'))).toBeNull()
+    expect(renderSvgBlock(svg('<text>x</text>', 'viewBox="not numbers"'))).toBeNull()
+  })
+
+  it('returns null instead of throwing on pathological nesting', () => {
+    const deep = `<svg viewBox="0 0 10 10">${'<g>'.repeat(110)}<text>x</text>${'</g>'.repeat(110)}</svg>`
+    expect(() => renderSvgBlock(deep)).not.toThrow()
+    expect(renderSvgBlock(deep)).toBeNull()
+  })
+
+  it('preserves deliberate white and accent color attributes', () => {
+    const result = renderSvgBlock(
+      '<svg viewBox="0 0 100 100">' +
+        '<rect width="100" height="100" fill="#1f2937"/>' +
+        '<text x="10" y="20" color="#ffffff" fill="currentColor">White</text>' +
+        '<g color="#4f8ef7"><circle cx="50" cy="50" r="4" fill="currentColor"/></g>' +
+        '</svg>'
+    )
+    expect(result).not.toBeNull()
+    const doc = new DOMParser().parseFromString(result!.html, 'image/svg+xml')
+    expect(doc.querySelector('text')?.getAttribute('color')).toBe('#ffffff')
+    expect(doc.querySelector('g')?.getAttribute('color')).toBe('#4f8ef7')
+  })
+
+  it('keeps a neutral label on an authored filled box', () => {
+    const result = renderSvgBlock(
+      '<svg viewBox="0 0 200 200">' +
+        '<rect x="0" y="0" width="100" height="100" fill="#1f2937"/>' +
+        '<text x="50" y="50" fill="#9ca3af">On box</text>' +
+        '<text x="150" y="150" fill="#4b5563">On surface</text>' +
+        '</svg>'
+    )
+    expect(result).not.toBeNull()
+    const doc = new DOMParser().parseFromString(result!.html, 'image/svg+xml')
+    const texts = doc.querySelectorAll('text')
+    expect(texts[0]?.getAttribute('fill')).toBe('#9ca3af')
+    expect(texts[1]?.getAttribute('fill')).toBe('currentColor')
+  })
+
+  it('gives unfilled text and neutral axis strokes the theme color', () => {
+    const result = renderSvgBlock(
+      '<svg viewBox="0 0 100 100">' +
+        '<text x="10" y="20">No fill</text>' +
+        '<path d="M0 0L100 100" fill="none" stroke="#4b5563"/>' +
+        '<linearGradient id="g"><stop offset="0" stop-color="#4b5563"/></linearGradient>' +
+        '</svg>'
+    )
+    expect(result).not.toBeNull()
+    const doc = new DOMParser().parseFromString(result!.html, 'image/svg+xml')
+    expect(doc.querySelector('text')?.getAttribute('fill')).toBe('currentColor')
+    expect(doc.querySelector('path')?.getAttribute('stroke')).toBe('currentColor')
+    expect(doc.querySelector('stop')?.getAttribute('stop-color')).toBe('currentColor')
+  })
+
   it('themes a neutral gray arrowhead inside a marker', () => {
     const result = renderSvgBlock(
       '<svg viewBox="0 0 100 100">' +

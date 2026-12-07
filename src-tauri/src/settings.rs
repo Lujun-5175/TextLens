@@ -49,6 +49,11 @@ pub enum SettingsError {
     ProviderNotFound(String),
     #[error("无法访问本地加密密钥存储")]
     SecretStorage,
+    /// The store exists but cannot be read right now (locked by another
+    /// process, permissions, or a transient I/O failure). This must not be
+    /// treated as corruption: quarantining it would destroy healthy keys.
+    #[error("本地加密密钥存储暂时不可用")]
+    SecretStorageUnavailable,
 }
 
 /// A deliberately small abstraction so repository tests can use an isolated
@@ -3172,6 +3177,32 @@ mod tests {
             persisted["diagramPrompt"],
             crate::models::DEFAULT_DIAGRAM_PROMPT
         );
+    }
+
+    #[test]
+    fn null_diagram_prompt_falls_back_without_discarding_other_settings() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let repository =
+            SettingsRepository::with_secret_store(&path, Arc::new(MemorySecrets::default()))
+                .unwrap();
+        drop(repository);
+
+        let mut payload: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        payload["diagramPrompt"] = serde_json::Value::Null;
+        payload["enabled"] = serde_json::Value::Bool(false);
+        fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
+
+        let reopened =
+            SettingsRepository::with_secret_store(&path, Arc::new(MemorySecrets::default()))
+                .unwrap();
+        let settings = reopened.get_settings();
+        assert_eq!(
+            settings.diagram_prompt,
+            crate::models::DEFAULT_DIAGRAM_PROMPT
+        );
+        assert!(!settings.enabled);
     }
 
     #[test]

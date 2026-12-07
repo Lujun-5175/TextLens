@@ -166,6 +166,16 @@ function draftFromAttachment(attachment: ChatImageAttachment): AttachmentDraft {
   }
 }
 
+function restoredAttachmentSequence(images: readonly ChatImageAttachment[]): number {
+  let max = 0
+  for (const image of images) {
+    const match = /^截图 (\d+)$/u.exec(image.name)
+    const value = match ? Number(match[1]) : 0
+    if (Number.isFinite(value)) max = Math.max(max, value)
+  }
+  return max
+}
+
 function isEditableTarget(target: EventTarget | null): boolean {
   return target instanceof HTMLInputElement ||
     target instanceof HTMLTextAreaElement ||
@@ -614,6 +624,7 @@ function ResultSessionApp({
   // because removal matched by name).
   const attachmentReservations = useRef(0)
   const [followUpSubmitting, setFollowUpSubmitting] = useState(false)
+  const [retracting, setRetracting] = useState(false)
   // A failed question lives only in `last_messages`; once it is withdrawn into
   // the composer, the native retry has no request left to replay and would
   // send the previous conversation instead. Hide that path until the edited
@@ -636,6 +647,8 @@ function ResultSessionApp({
   const selectionFrame = useRef<number | null>(null)
   const retryInFlight = useRef(false)
   const followUpInFlight = useRef(false)
+  const retractInFlight = useRef(false)
+  const composerEpoch = useRef(0)
   const preparingRequestRef = useRef<string | null>(null)
   const pendingTranslation = useRef<{
     previous: TranslationLanguage | null
@@ -672,7 +685,7 @@ function ResultSessionApp({
   // the stop control lives, and hiding the field makes the window feel dead.
   const askComposerVisible = isAsk && isAiAction && (showFollowUp || status === 'streaming')
   const followUpDisabled =
-    followUpSubmitting || preparingRequestId !== null ||
+    followUpSubmitting || preparingRequestId !== null || retrying || retracting ||
     status === 'streaming' ||
     (!isAsk && status !== 'completed') ||
     // A stopped stream is still a conversation: its partial answer was
@@ -733,7 +746,9 @@ function ResultSessionApp({
   const modelSummary = selectedModel
     ? `${selectedModel.providerName} · ${selectedModel.modelName}`
     : '未选择模型'
-  const modelSwitchDisabled = status === 'streaming' || routeSwitching || retrying || preparingRequestId !== null
+  const modelSwitchDisabled =
+    status === 'streaming' || routeSwitching || retrying || retracting ||
+    preparingRequestId !== null || questionRetracted
 
   const trackAcceptedRequest = useCallback((acceptedRequestId: string | undefined): void => {
     if (!acceptedRequestId) return
@@ -1010,6 +1025,7 @@ function ResultSessionApp({
     }
     const batch = images.slice(0, room)
     attachmentReservations.current += batch.length
+    const epoch = composerEpoch.current
     const prepared: AttachmentDraft[] = []
     try {
       for (const file of batch) {
@@ -1022,7 +1038,9 @@ function ResultSessionApp({
     } finally {
       attachmentReservations.current -= batch.length
     }
-    if (prepared.length > 0) {
+    // A switch or a sent message invalidates the composer this paste started
+    // in; a late decode must not leak an image into the next conversation.
+    if (prepared.length > 0 && epoch === composerEpoch.current) {
       setAttachments((current) => [...current, ...prepared].slice(0, MAX_ATTACHMENTS))
     }
     const unreadable = batch.length - prepared.length
@@ -1048,6 +1066,7 @@ function ResultSessionApp({
     snapshot: ResultSessionSnapshot,
     nextTurns: TranscriptTurn[]
   ): void => {
+    composerEpoch.current += 1
     hydrateActionEventStore(snapshot)
     setSession(snapshot)
     setPinned(snapshot.pinned)
@@ -1071,6 +1090,7 @@ function ResultSessionApp({
     if (
       followUpInFlight.current ||
       retryInFlight.current ||
+      retractInFlight.current ||
       preparingRequestRef.current !== null ||
       status === 'streaming'
     ) {
@@ -1124,6 +1144,7 @@ function ResultSessionApp({
   // question) and returns it here. The pencil under the message is the entry
   // point; retry stays available only while that question is still in context.
   const editLastQuestion = useCallback(async (): Promise<void> => {
+    if (retractInFlight.current) return
     if (!window.textLens.retractAskQuestion) {
       setCommandMessage('当前版本不支持编辑问题')
       return
@@ -1131,10 +1152,16 @@ function ResultSessionApp({
     if (conversationSwitchBlocked()) return
     const wasError = status === 'error'
     const failure = errorMessage
+    retractInFlight.current = true
+    setRetracting(true)
     try {
       const result = await window.textLens.retractAskQuestion(sessionId)
       adoptConversationSnapshot(result.snapshot, result.snapshot.transcript ?? [])
       setFollowUpQuestion(result.question)
+      attachmentSeq.current = Math.max(
+        attachmentSeq.current,
+        restoredAttachmentSequence(result.images)
+      )
       setAttachments(result.images.map(draftFromAttachment))
       setQuestionRetracted(true)
       setCommandMessage(
@@ -1143,6 +1170,9 @@ function ResultSessionApp({
       window.requestAnimationFrame(() => followUpRef.current?.focus())
     } catch (error) {
       setCommandMessage(getErrorMessage(error, '无法撤回问题'))
+    } finally {
+      retractInFlight.current = false
+      setRetracting(false)
     }
   }, [adoptConversationSnapshot, conversationSwitchBlocked, errorMessage, sessionId, status])
 
@@ -1157,6 +1187,10 @@ function ResultSessionApp({
         : status === 'completed'
     // An image-only question is a complete request.
     if ((!question && attachments.length === 0) || followUpInFlight.current || retryInFlight.current || preparingRequestRef.current || !canSubmit) return
+    if (attachmentReservations.current > 0) {
+      setCommandMessage('截图还在读取，请稍候再发送')
+      return
+    }
     followUpInFlight.current = true
     setCommandMessage('')
     setFollowUpSubmitting(true)
@@ -1202,6 +1236,7 @@ function ResultSessionApp({
       trackAcceptedRequest(result.requestId)
       setFollowUpQuestion('')
       setAttachments([])
+      composerEpoch.current += 1
       setQuestionRetracted(false)
       reconcilePendingFollowUp(pending)
     } catch (error) {
@@ -1594,6 +1629,7 @@ function ResultSessionApp({
   keyboardState.current = { status, isAsk, hasTurns, cancel, closeWindow, retry, copy }
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.defaultPrevented) return
       if (isEditableTarget(event.target) || event.metaKey || event.ctrlKey || event.altKey) return
       const current = keyboardState.current
       const key = event.key.toLowerCase()
@@ -2072,6 +2108,7 @@ function ResultSessionApp({
                   turn.role === 'user' &&
                   index === lastUserIndex &&
                   !retrying &&
+                  !retracting &&
                   !followUpSubmitting &&
                   preparingRequestId === null &&
                   (status === 'completed' || status === 'cancelled' || status === 'error')
@@ -2228,13 +2265,6 @@ function ResultSessionApp({
               className={`result-composer ${attachments.length > 0 ? 'result-composer--attached' : ''}`}
               data-disabled={followUpDisabled || undefined}
             >
-              {isAsk && contextUsage && (
-                <ContextRing
-                  usedTokens={contextUsage.tokens}
-                  limitTokens={MODEL_CONTEXT_WINDOW_TOKENS}
-                  source={contextUsage.source}
-                />
-              )}
               {attachments.length > 0 && (
                 <div className="result-composer__attachments" aria-label="已附带的截图">
                   {attachments.map((draft) => (
@@ -2257,6 +2287,13 @@ function ResultSessionApp({
                 </div>
               )}
               <div className="result-composer__row">
+              {isAsk && contextUsage && (
+                <ContextRing
+                  usedTokens={contextUsage.tokens}
+                  limitTokens={MODEL_CONTEXT_WINDOW_TOKENS}
+                  source={contextUsage.source}
+                />
+              )}
               <textarea
                 aria-label="继续提问"
                 ref={followUpRef}

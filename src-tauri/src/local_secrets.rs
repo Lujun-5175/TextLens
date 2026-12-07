@@ -47,6 +47,9 @@ pub(crate) struct LocalEncryptedStore {
     /// The original secret files were unreadable and were moved aside. Writes
     /// may replace a still-present corrupt key instead of failing forever.
     recovering: bool,
+    /// The files exist but a transient I/O/permission failure prevented
+    /// reading them. Keep them untouched and refuse writes until a restart.
+    unavailable: bool,
 }
 
 impl LocalEncryptedStore {
@@ -69,8 +72,20 @@ impl LocalEncryptedStore {
                         key_path,
                         entries: Mutex::new(HashMap::new()),
                         recovering: true,
+                        unavailable: false,
                     }),
                 }
+            }
+            Err(SettingsError::SecretStorageUnavailable) => {
+                // Do not rename or overwrite a store that is merely locked.
+                eprintln!("[settings] stage=secret-store-unavailable");
+                Ok(Self {
+                    data_path,
+                    key_path,
+                    entries: Mutex::new(HashMap::new()),
+                    recovering: false,
+                    unavailable: true,
+                })
             }
             Err(error) => Err(error),
         }
@@ -83,15 +98,22 @@ impl LocalEncryptedStore {
             key_path,
             entries: Mutex::new(entries),
             recovering: false,
+            unavailable: false,
         })
     }
 
     fn persist(&self, entries: &HashMap<String, String>) -> Result<(), SettingsError> {
+        if self.unavailable {
+            return Err(SettingsError::SecretStorageUnavailable);
+        }
         let mut key_bytes = match load_or_create_key(&self.key_path) {
             Ok(key) => key,
-            // The key file could not be quarantined (locked/read-only); a new
-            // key is the only way to make the store writable again.
-            Err(_) if self.recovering => replace_key(&self.key_path)?,
+            // The key file could not be quarantined (locked/read-only); keep a
+            // recoverable copy, then replace it so the store can be written.
+            Err(_) if self.recovering => {
+                quarantine_secret_file(&self.key_path);
+                replace_key(&self.key_path)?
+            }
             Err(error) => return Err(error),
         };
         let encrypted = encrypt_entries(entries, &key_bytes);
@@ -142,7 +164,7 @@ fn load_entries(
             }
             return Ok(HashMap::new());
         }
-        Err(_) => return Err(SettingsError::SecretStorage),
+        Err(_) => return Err(SettingsError::SecretStorageUnavailable),
     };
     if metadata.len() > MAX_ENCRYPTED_FILE_SIZE {
         return Err(SettingsError::SecretStorage);
@@ -153,7 +175,7 @@ fn load_entries(
         harden_directory(parent)?;
     }
 
-    let encoded = fs::read(data_path).map_err(|_| SettingsError::SecretStorage)?;
+    let encoded = fs::read(data_path).map_err(|_| SettingsError::SecretStorageUnavailable)?;
     let file: EncryptedSecretsFile =
         serde_json::from_slice(&encoded).map_err(|_| SettingsError::SecretStorage)?;
     if file.version != FORMAT_VERSION {
@@ -261,7 +283,15 @@ fn key_creation_lock() -> &'static Mutex<()> {
 }
 
 fn read_key(path: &Path) -> Result<[u8; KEY_LENGTH], SettingsError> {
-    let bytes = fs::read(path).map_err(|_| SettingsError::SecretStorage)?;
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        // A genuinely missing key can be created by load_or_create_key.
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Err(SettingsError::SecretStorage)
+        }
+        // Locked/read-only/permission failures are not corruption.
+        Err(_) => return Err(SettingsError::SecretStorageUnavailable),
+    };
     let key: [u8; KEY_LENGTH] = bytes.try_into().map_err(|_| SettingsError::SecretStorage)?;
     harden_existing_file(path)?;
     Ok(key)
@@ -408,7 +438,7 @@ fn harden_existing_file(path: &Path) -> Result<(), SettingsError> {
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(|_| SettingsError::SecretStorage)?;
+            .map_err(|_| SettingsError::SecretStorageUnavailable)?;
     }
     #[cfg(not(unix))]
     let _ = path;
@@ -420,7 +450,7 @@ fn harden_directory(path: &Path) -> Result<(), SettingsError> {
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-            .map_err(|_| SettingsError::SecretStorage)?;
+            .map_err(|_| SettingsError::SecretStorageUnavailable)?;
     }
     #[cfg(not(unix))]
     let _ = path;
@@ -491,6 +521,25 @@ mod tests {
             reopened.get("provider-a").unwrap().as_deref(),
             Some("sk-fresh")
         );
+    }
+
+    #[test]
+    fn unreadable_secret_store_is_not_quarantined_or_overwritten() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        let data_path = directory.path().join(ENCRYPTED_SECRETS_FILE_NAME);
+        // A directory at the data path makes metadata succeed but read fail,
+        // which is the "locked/unavailable" shape, not corruption.
+        fs::create_dir(&data_path).unwrap();
+
+        let store = LocalEncryptedStore::for_settings_file(&settings_path).unwrap();
+        assert!(store.unavailable);
+        assert!(store.set("account", "secret").is_err());
+        assert!(data_path.is_dir());
+        assert!(!directory
+            .path()
+            .join("api-keys.enc.json.invalid-1")
+            .exists());
     }
 
     #[test]

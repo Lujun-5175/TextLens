@@ -211,6 +211,16 @@ pub(super) enum TransitionResult {
 pub(super) struct CancelTransition {
     pub cancellation: Option<CancellationToken>,
     pub timer: TimerDirective,
+    /// A running Ask stream already showed the user a partial answer. The
+    /// service commits that text into the conversation context before the
+    /// slot is cleared, so Continue and Edit operate on the visible turn.
+    pub cancelled_context: Option<CancelledContext>,
+}
+
+#[derive(Debug)]
+pub(super) struct CancelledContext {
+    pub ticket: RequestTicket,
+    pub content: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1027,6 +1037,13 @@ impl SessionTable {
             }
             _ => unreachable!("cancel sequence reservation must match its request kind"),
         };
+        let cancelled_context = match &cancel_kind {
+            CancelKind::CommitRunning { ticket, .. } => Some(CancelledContext {
+                ticket: ticket.clone(),
+                content: state.snapshot.content.clone(),
+            }),
+            _ => None,
+        };
         let cancellation = match std::mem::replace(&mut state.request_slot, RequestSlot::Vacant) {
             RequestSlot::Preparing { cancellation, .. }
             | RequestSlot::Running { cancellation, .. } => cancellation,
@@ -1035,6 +1052,7 @@ impl SessionTable {
         Ok(CancelTransition {
             cancellation: Some(cancellation),
             timer,
+            cancelled_context,
         })
     }
 

@@ -91,7 +91,10 @@ describe('AskHistoryMenu', () => {
     renderMenu()
     fireEvent.click(screen.getByRole('button', { name: '历史对话' }))
     expect(await screen.findByText('还没有历史对话')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '导出全部' })).toBeDisabled()
+    // The archive can still hold conversations when the live list is empty;
+    // export/clear must remain available for that case.
+    expect(screen.getByRole('button', { name: '导出全部' })).not.toBeDisabled()
+    expect(screen.getByRole('button', { name: '清空历史' })).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: '新对话' }))
     await waitFor(() => expect(newConversation).toHaveBeenCalledOnce())

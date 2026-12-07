@@ -33,9 +33,13 @@ pub(crate) const ASK_HISTORY_LIMIT: usize = 3;
 const RECORD_FILE: &str = "conversation.json";
 const IMAGES_DIR: &str = "images";
 const MAX_TITLE_CHARS: usize = 80;
-const MAX_TURN_TEXT_BYTES: usize = 64 * 1024;
-const MAX_ASK_SYSTEM_BYTES: usize = 64 * 1024;
-const MAX_SOURCE_TEXT_BYTES: usize = 32 * 1024;
+// The live limits are character-based (200k conversation context, 50k prompt,
+// 20k selection), so Chinese text at 3 bytes/char outgrew the old 64 KiB caps
+// well before the app needed to truncate. Keep byte caps as a storage safety
+// net, but size them above the live limits.
+const MAX_TURN_TEXT_BYTES: usize = 1024 * 1024;
+const MAX_ASK_SYSTEM_BYTES: usize = 512 * 1024;
+const MAX_SOURCE_TEXT_BYTES: usize = 256 * 1024;
 const MAX_TURNS: usize = 80;
 const MAX_IMAGES_PER_TURN: usize = 4;
 const MAX_IMAGE_BASE64_BYTES: usize = 5 * 1024 * 1024;
@@ -344,29 +348,33 @@ pub(crate) fn export_conversation(
     export_record(root, &record, destination)
 }
 
-/// Exports every valid live conversation under `destination`, one folder each,
-/// and writes an index. Archived conversations are not included; they already
-/// live in their own directory.
+/// Exports every valid conversation, live and archived, one folder each, and
+/// writes an index. "Export all" is the backup path before "clear", so it must
+/// include the archive that clear will also delete.
 pub(crate) fn export_all(root: &Path, destination: &Path) -> Result<(PathBuf, usize), String> {
     fs::create_dir_all(destination).map_err(|error| format!("无法创建导出目录：{error}"))?;
-    let mut records = Vec::new();
-    if let Ok(entries) = fs::read_dir(root) {
+    let archive = archive_root_for_store(root);
+    let mut records: Vec<(PathBuf, AskConversation)> = Vec::new();
+    for source in [root, archive.as_path()] {
+        let Ok(entries) = fs::read_dir(source) else {
+            continue;
+        };
         for entry in entries.flatten() {
             if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
             if let Some(record) = read_record(&entry.path()) {
-                records.push(record);
+                records.push((source.to_path_buf(), record));
             }
         }
     }
-    records.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+    records.sort_by(|left, right| right.1.updated_at.cmp(&left.1.updated_at));
 
     let mut index = String::from("# Ask 对话导出\n\n");
     let mut exported = 0usize;
-    for record in &records {
+    for (source, record) in &records {
         let folder = unique_export_folder(destination, record);
-        export_record(root, record, &destination.join(&folder))?;
+        export_record(source, record, &destination.join(&folder))?;
         index.push_str(&format!(
             "- [{}](<{}/conversation.md>) — {}\n",
             markdown_alt(&markdown_title(&record.title)),
@@ -700,6 +708,21 @@ mod tests {
     }
 
     #[test]
+    fn preserves_a_long_cjk_answer_below_the_store_cap() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = store_root(directory.path());
+        let id = "44444444-4444-4444-4444-444444444444";
+        let long_answer = "中".repeat(100_000);
+        let mut record = conversation(id, "长回答");
+        record.turns[1].content = long_answer.clone();
+        save(&root, record, &[Vec::new(), Vec::new()]).unwrap();
+
+        let loaded = load_one(&root, id).unwrap();
+        assert_eq!(loaded.turns[1].content, long_answer);
+        assert!(!loaded.turns[1].content.contains("已截断"));
+    }
+
+    #[test]
     fn updates_keep_the_first_creation_time_and_reenforce_caps() {
         let directory = tempfile::tempdir().unwrap();
         let root = store_root(directory.path());
@@ -845,6 +868,34 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn exports_archived_conversations_too() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = store_root(directory.path());
+        save(
+            &root,
+            conversation("77777777-7777-7777-7777-777777777777", "当前对话"),
+            &[Vec::new(), Vec::new()],
+        )
+        .unwrap();
+        save(
+            &root,
+            conversation("88888888-8888-8888-8888-888888888888", "归档对话"),
+            &[Vec::new(), Vec::new()],
+        )
+        .unwrap();
+        let archived_id = "88888888-8888-8888-8888-888888888888";
+        archive_conversation(&root, archived_id, &root.join(archived_id)).unwrap();
+
+        let output = tempfile::tempdir().unwrap();
+        let destination = output.path().join("all");
+        let (path, count) = export_all(&root, &destination).unwrap();
+        assert_eq!(count, 2);
+        let index = fs::read_to_string(path.join("index.md")).unwrap();
+        assert!(index.contains("当前对话"));
+        assert!(index.contains("归档对话"));
     }
 
     #[test]

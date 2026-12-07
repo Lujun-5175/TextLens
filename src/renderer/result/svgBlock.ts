@@ -12,6 +12,9 @@ export interface RenderedSvgBlock {
  * inline would hurt the result window more than showing the source.
  */
 const MAX_SVG_SOURCE_CHARS = 120_000
+/** A static answer diagram is small; this also bounds serializer work. */
+const MAX_SVG_ELEMENTS = 2_000
+const MAX_SVG_DEPTH = 100
 
 const SVG_NAMESPACE = 'http://www.w3.org/2000/svg'
 
@@ -70,10 +73,10 @@ const SANITIZE_CONFIG = {
   ],
   // Inline SVG lives inside the app document: a style attribute could move or
   // hide app chrome, so diagrams must use presentation attributes only.
-  // `color` is dropped everywhere: models use it to hard-code a "muted" gray,
-  // which overrides the app's text color for every currentColor descendant and
-  // becomes unreadable on the dark theme.
-  FORBID_ATTR: ['style', 'src', 'srcset', 'color']
+  // `color` is normalized separately: the root always follows the theme, and
+  // descendant neutral grays are removed, while deliberate white/accent colors
+  // on authored groups survive.
+  FORBID_ATTR: ['style', 'src', 'srcset']
 }
 
 /**
@@ -92,9 +95,20 @@ export function renderSvgBlock(source: string): RenderedSvgBlock | null {
     return null
   }
 
+  try {
+    return renderSvgDocument(trimmed)
+  } catch {
+    // Pathological nesting can make the serializer throw. A figure must never
+    // take down the whole rich answer; fall back to the source block instead.
+    return null
+  }
+}
+
+function renderSvgDocument(trimmed: string): RenderedSvgBlock | null {
   const parsedRoot = parseSvgRoot(trimmed)
   if (!parsedRoot) return null
   const root = parsedRoot
+  if (!withinSvgBudget(root)) return null
 
   // A root without a viewBox cannot scale. Fall back unless numeric
   // width/height can supply one; then drop the fixed dimensions.
@@ -108,8 +122,11 @@ export function renderSvgBlock(source: string): RenderedSvgBlock | null {
   root.removeAttribute('height')
   if (!root.namespaceURI) root.setAttribute('xmlns', SVG_NAMESPACE)
 
+  normalizeColorAttributes(root)
   prefixSvgIds(root)
   adaptNeutralTextFills(root)
+  adaptNeutralStrokes(root)
+  adaptNeutralGradientStops(root)
   const title = textOfFirst(root, 'title').slice(0, 200)
   const description = textOfFirst(root, 'desc').slice(0, 300)
 
@@ -125,7 +142,7 @@ export function renderSvgBlock(source: string): RenderedSvgBlock | null {
   if (!checkedRoot || checkedRoot.localName.toLowerCase() !== 'svg') return null
   if (!onlyAllowedElements(checkedRoot)) return null
   stripExternalUrls(checkedRoot)
-  if (!checkedRoot.getAttribute('viewBox')) return null
+  if (!validViewBox(checkedRoot.getAttribute('viewBox'))) return null
 
   return {
     html: new XMLSerializer().serializeToString(checkedRoot),
@@ -140,14 +157,40 @@ function textOfFirst(root: Element, tag: string): string {
 }
 
 const NEUTRAL_TEXT_CHANNEL_SPREAD = 40
-const NEAR_WHITE_CUTOFF = 230
+const NEAR_WHITE_CUTOFF = 200
 const SMALL_MARKER_RADIUS = 8
+const DARK_COLOR_ATTRIBUTE_MAX = 150
+
+/**
+ * The root color always follows the theme. On descendants, only dark neutral
+ * grays are removed: a deliberate white or accent `color` used by a label on
+ * an authored dark box must survive.
+ */
+function normalizeColorAttributes(root: Element): void {
+  for (const element of [root, ...Array.from(root.querySelectorAll('*'))]) {
+    const color = Array.from(element.attributes)
+      .find((attribute) => attribute.localName.toLowerCase() === 'color')
+    if (!color) continue
+    if (element === root || isDarkNeutralGray(color.value)) {
+      element.removeAttribute(color.name)
+    }
+  }
+}
+
+function isDarkNeutralGray(value: string): boolean {
+  const rgb = parseColor(value)
+  if (!rgb) return false
+  const max = Math.max(...rgb)
+  const min = Math.min(...rgb)
+  return max - min <= NEUTRAL_TEXT_CHANNEL_SPREAD && max <= DARK_COLOR_ATTRIBUTE_MAX
+}
 
 /**
  * Models often use #4b5563 or #5b6472 as a "muted" label color. That reads
  * fine on a white page and is nearly invisible on the dark theme. Neutral
  * gray text — and small gray equilibrium markers — should follow the theme's
- * text color. Accent-colored labels and authored shapes stay untouched.
+ * text color. Labels sitting on an authored filled box keep their own color,
+ * because currentColor may match the box in the other theme.
  */
 function adaptNeutralTextFills(root: Element): void {
   for (const element of [root, ...Array.from(root.querySelectorAll('*'))]) {
@@ -158,19 +201,106 @@ function adaptNeutralTextFills(root: Element): void {
       (name === 'path' || name === 'polygon' || name === 'polyline' || name === 'circle') &&
       element.closest('marker') !== null
     if (!isText && !isSmallMarker && !isMarkerShape) continue
+
     const fill = effectiveFill(element)
-    if (fill && isNeutralGray(fill)) {
-      element.setAttribute('fill', 'currentColor')
+    if (fill === null) {
+      // SVG text defaults to black; on a dark figure surface that is invisible.
+      if (isText) element.setAttribute('fill', 'currentColor')
+      continue
+    }
+    if (!isNeutralGray(fill)) continue
+    if (isText && hasFilledBackdrop(element)) continue
+    element.setAttribute('fill', 'currentColor')
+  }
+}
+
+/**
+ * A text label directly on a filled rectangle is authored for that backdrop.
+ * Keep its color instead of replacing it with the app's currentColor. This is
+ * intentionally a conservative geometry check, not a full hit test.
+ */
+function hasFilledBackdrop(element: Element): boolean {
+  const point = textAnchorPoint(element)
+  if (!point) return false
+  let sibling = element.previousElementSibling
+  while (sibling) {
+    if (rectCoversPoint(sibling, point)) return true
+    sibling = sibling.previousElementSibling
+  }
+
+  const container = element.parentElement
+  if (container) {
+    let containerSibling = container.previousElementSibling
+    while (containerSibling) {
+      if (rectCoversPoint(containerSibling, point)) return true
+      containerSibling = containerSibling.previousElementSibling
+    }
+  }
+  return false
+}
+
+function textAnchorPoint(element: Element): { x: number; y: number } | null {
+  const x = Number.parseFloat(element.getAttribute('x') ?? '0')
+  const y = Number.parseFloat(element.getAttribute('y') ?? '0')
+  return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null
+}
+
+function isOpaqueFill(fill: string | null, fillOpacity: string | null): boolean {
+  if (!fill || fill === 'none' || fill === 'transparent') return false
+  const opacity = Number.parseFloat(fillOpacity ?? '1')
+  return !Number.isFinite(opacity) || opacity >= 0.5
+}
+
+function rectCoversPoint(element: Element, point: { x: number; y: number }): boolean {
+  if (element.localName.toLowerCase() !== 'rect') return false
+  if (!isOpaqueFill(element.getAttribute('fill'), element.getAttribute('fill-opacity'))) {
+    return false
+  }
+  const x = Number.parseFloat(element.getAttribute('x') ?? '0')
+  const y = Number.parseFloat(element.getAttribute('y') ?? '0')
+  const width = Number.parseFloat(element.getAttribute('width') ?? '0')
+  const height = Number.parseFloat(element.getAttribute('height') ?? '0')
+  return Number.isFinite(x) && Number.isFinite(y) &&
+    Number.isFinite(width) && Number.isFinite(height) &&
+    width > 0 && height > 0 &&
+    point.x >= x && point.x <= x + width &&
+    point.y >= y && point.y <= y + height
+}
+
+function adaptNeutralStrokes(root: Element): void {
+  for (const element of [root, ...Array.from(root.querySelectorAll('*'))]) {
+    const name = element.localName.toLowerCase()
+    if (name === 'text' || name === 'tspan') continue
+    const fill = effectiveFill(element)
+    const lineLike = name === 'line' || fill === 'none'
+    if (!lineLike) continue
+    const stroke = effectiveAttribute(element, 'stroke')
+    if (stroke && isNeutralGray(stroke)) {
+      element.setAttribute('stroke', 'currentColor')
+    }
+  }
+}
+
+function adaptNeutralGradientStops(root: Element): void {
+  for (const element of [root, ...Array.from(root.querySelectorAll('*'))]) {
+    if (element.localName.toLowerCase() !== 'stop') continue
+    const stopColor = element.getAttribute('stop-color')
+    if (stopColor && isNeutralGray(stopColor)) {
+      element.setAttribute('stop-color', 'currentColor')
     }
   }
 }
 
 /** Text can inherit a group's fill; check the nearest authored fill too. */
 function effectiveFill(element: Element): string | null {
+  return effectiveAttribute(element, 'fill')
+}
+
+function effectiveAttribute(element: Element, name: string): string | null {
   let current: Element | null = element
   while (current) {
-    const fill = current.getAttribute('fill')
-    if (fill) return fill
+    const value = current.getAttribute(name)
+    if (value) return value
     current = current.parentElement
   }
   return null
@@ -254,9 +384,46 @@ function numericLength(value: string | null): number | null {
   return Number.isFinite(length) && length > 0 ? length : null
 }
 
+/** Keep serializer and sanitizer work bounded for pathological model output. */
+function withinSvgBudget(root: Element): boolean {
+  let count = 0
+  const stack: Array<{ element: Element; depth: number }> = [{ element: root, depth: 0 }]
+  while (stack.length > 0) {
+    const current = stack.pop()
+    if (!current) break
+    count += 1
+    if (count > MAX_SVG_ELEMENTS || current.depth > MAX_SVG_DEPTH) return false
+    for (const child of Array.from(current.element.children)) {
+      stack.push({ element: child, depth: current.depth + 1 })
+    }
+  }
+  return true
+}
+
+function validViewBox(value: string | null): boolean {
+  if (!value) return false
+  const parts = value.trim().split(/[\s,]+/).map(Number)
+  return parts.length === 4 &&
+    parts.every((part) => Number.isFinite(part)) &&
+    (parts[2] ?? 0) > 0 &&
+    (parts[3] ?? 0) > 0
+}
+
+const PAINT_URL_ATTRIBUTES = new Set(['fill', 'stroke'])
+const REFERENCE_URL_ATTRIBUTES = new Set([
+  'marker-start',
+  'marker-mid',
+  'marker-end',
+  'clip-path',
+  'mask',
+  'filter'
+])
+
 /**
  * Inline SVG ids share the whole document. Prefix every id and rewrite internal
  * references so a model cannot clobber app ids or pick up app CSS by accident.
+ * Attribute names are normalized case-insensitively: `xlink:HREF` and `FILL`
+ * are legal in XML and used to slip past the exact-case lookups.
  */
 function prefixSvgIds(root: Element): void {
   const prefix = `svg-${Math.random().toString(36).slice(2, 10)}-`
@@ -264,43 +431,68 @@ function prefixSvgIds(root: Element): void {
   const elements = [root, ...Array.from(root.querySelectorAll('*'))]
 
   for (const element of elements) {
-    const id = element.getAttribute('id')
-    if (!id) continue
+    const idAttribute = Array.from(element.attributes)
+      .find((attribute) => attribute.localName.toLowerCase() === 'id')
+    if (!idAttribute) continue
+    const id = idAttribute.value
     const next = `${prefix}${id.replace(/[^A-Za-z0-9_-]/g, '-')}`
     ids.set(id, next)
+    element.removeAttribute(idAttribute.name)
     element.setAttribute('id', next)
   }
 
-  const referenceAttributes = [
-    'href',
-    'xlink:href',
-    'fill',
-    'stroke',
-    'marker-start',
-    'marker-mid',
-    'marker-end',
-    'clip-path',
-    'mask',
-    'filter'
-  ]
   for (const element of elements) {
-    for (const name of referenceAttributes) {
-      const value = element.getAttribute(name)
-      if (!value) continue
-      const rewritten = value.replace(/#([A-Za-z_][\w:.-]*)/g, (match, id: string) => {
-        const next = ids.get(id)
-        return next ? `#${next}` : match
-      })
-      element.setAttribute(name, rewritten)
+    let href: string | null = null
+    for (const attribute of Array.from(element.attributes)) {
+      const name = attribute.localName.toLowerCase()
+      const value = attribute.value
+
+      if (name === 'href') {
+        const rewritten = rewriteIdReferences(value, ids)
+        if (href === null) href = rewritten
+        element.removeAttribute(attribute.name)
+        continue
+      }
+
+      if (PAINT_URL_ATTRIBUTES.has(name)) {
+        // Only url(#id) is a reference here; a bare #abc is a color, not an id.
+        const rewritten = rewriteUrlReferences(value, ids)
+        if (rewritten !== value || attribute.name !== name) {
+          element.removeAttribute(attribute.name)
+          element.setAttribute(name, rewritten)
+        }
+        continue
+      }
+
+      if (REFERENCE_URL_ATTRIBUTES.has(name)) {
+        const rewritten = rewriteIdReferences(value, ids)
+        if (rewritten !== value || attribute.name !== name) {
+          element.removeAttribute(attribute.name)
+          element.setAttribute(name, rewritten)
+        }
+      }
     }
     // Modern SVG2 `href`; drop the legacy namespace attribute so the
     // sanitizer's URL check sees one address.
-    const legacy = element.getAttribute('xlink:href')
-    if (legacy !== null) {
-      if (!element.getAttribute('href')) element.setAttribute('href', legacy)
-      element.removeAttribute('xlink:href')
-    }
+    if (href !== null) element.setAttribute('href', href)
   }
+}
+
+function rewriteIdReferences(value: string, ids: ReadonlyMap<string, string>): string {
+  return value.replace(/#([A-Za-z_][\w:.-]*)/g, (match, id: string) => {
+    const next = ids.get(id)
+    return next ? `#${next}` : match
+  })
+}
+
+function rewriteUrlReferences(value: string, ids: ReadonlyMap<string, string>): string {
+  return value.replace(
+    /url\(\s*(['"]?)#([A-Za-z_][\w:.-]*)\1\s*\)/gi,
+    (match, _quote: string, id: string) => {
+      const next = ids.get(id)
+      return next ? `url(#${next})` : match
+    }
+  )
 }
 
 function onlyAllowedElements(root: Element): boolean {
@@ -319,26 +511,54 @@ function onlyAllowedElements(root: Element): boolean {
 function stripExternalUrls(root: Element): void {
   for (const element of [root, ...Array.from(root.querySelectorAll('*'))]) {
     for (const attribute of Array.from(element.attributes)) {
-      const name = attribute.name.toLowerCase()
+      const name = attribute.localName.toLowerCase()
       if (name === 'style') {
         element.removeAttribute(attribute.name)
         continue
       }
-      if (name === 'href' && !attribute.value.trim().startsWith('#')) {
-        element.removeAttribute(attribute.name)
+      if (name === 'href') {
+        if (!attribute.value.trim().startsWith('#')) {
+          element.removeAttribute(attribute.name)
+        }
         continue
       }
-      if (!attribute.value.includes('url(')) continue
-      const cleaned = attribute.value.replace(
-        /url\(\s*([^)]*?)\s*\)/gi,
-        (match, target: string) => {
-          const reference = target.replace(/^['"]|['"]$/g, '')
-          return reference.startsWith('#') ? match : 'none'
-        }
-      )
+      const cleaned = removeExternalUrlReferences(attribute.value)
       if (cleaned !== attribute.value) {
         element.setAttribute(attribute.name, cleaned)
       }
     }
   }
+}
+
+/**
+ * CSS allows mixed-case and escaped function names (`URL`, `\75rl`). A literal
+ * `url(` check misses both, so decode escapes for detection and drop any paint
+ * value whose decoded form still points outside this SVG.
+ */
+function removeExternalUrlReferences(value: string): string {
+  const decoded = decodeCssEscapes(value)
+  if (!/url\(/i.test(decoded)) return value
+
+  const cleaned = value.replace(
+    /url\(\s*(['"]?)([^)'"]*)\1\s*\)/gi,
+    (match, _quote: string, target: string) =>
+      target.trim().startsWith('#') ? match : 'none'
+  )
+  if (cleaned !== value) return cleaned
+
+  // The URL only appeared after decoding an escape, so the literal regex could
+  // not rewrite it. Keep a verified local-only reference, otherwise drop it.
+  const references = [...decoded.matchAll(/url\(\s*(['"]?)([^)'"]*)\1\s*\)/gi)]
+  const localOnly = references.length > 0 &&
+    references.every((reference) => (reference[2] ?? '').trim().startsWith('#'))
+  return localOnly ? value : 'none'
+}
+
+function decodeCssEscapes(value: string): string {
+  return value.replace(/\\([0-9a-f]{1,6})\s?/gi, (_match, hex: string) => {
+    const code = Number.parseInt(hex, 16)
+    return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+      ? String.fromCodePoint(code)
+      : ''
+  })
 }

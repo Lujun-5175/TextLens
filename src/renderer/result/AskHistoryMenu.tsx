@@ -59,14 +59,18 @@ export function AskHistoryMenu({
     const closeOnEscape = (event: KeyboardEvent): void => {
       if (event.key === 'Escape') {
         event.preventDefault()
+        // The result window also listens for Escape to close itself. Consume
+        // this one in the capture phase so dismissing the popover cannot
+        // destroy the window and the unsent draft.
+        event.stopPropagation()
         setOpen(false)
       }
     }
     document.addEventListener('pointerdown', closeOnOutside)
-    window.addEventListener('keydown', closeOnEscape)
+    window.addEventListener('keydown', closeOnEscape, true)
     return () => {
       document.removeEventListener('pointerdown', closeOnOutside)
-      window.removeEventListener('keydown', closeOnEscape)
+      window.removeEventListener('keydown', closeOnEscape, true)
     }
   }, [open])
 
@@ -236,7 +240,7 @@ export function AskHistoryMenu({
             <button
               className="result-history__export-all"
               type="button"
-              disabled={items === null || items.length === 0}
+              disabled={items === null}
               onClick={() => void exportAll()}
             >
               <Download size={13} aria-hidden="true" />
@@ -251,10 +255,11 @@ export function AskHistoryMenu({
               <FolderOpen size={13} aria-hidden="true" />
               归档
             </button>
-            {items !== null && items.length > 0 && (
+            {items !== null && (
               <button
                 className={`result-history__clear ${confirmClear ? 'is-confirming' : ''}`}
                 type="button"
+                title="同时清除归档对话"
                 onClick={() => void clearAll()}
               >
                 {confirmClear ? '再点一次清空全部' : '清空历史'}

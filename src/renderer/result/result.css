@@ -1545,13 +1545,14 @@ body,
   border-radius: var(--radius-md);
 }
 
-/* A context meter floats just above the composer; hovering or focusing the
-   ring reveals one compact card without changing the footer's layout. */
+/* The context meter sits at the left edge of the input row. Its card opens
+   upward, so it does not change the composer's height. */
 .result-context {
-  position: absolute;
-  bottom: calc(100% + 6px);
-  left: 8px;
+  position: relative;
   z-index: var(--z-popover);
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
 }
 
 .result-context__trigger {
