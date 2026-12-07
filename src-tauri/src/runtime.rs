@@ -31,8 +31,8 @@ use uuid::Uuid;
 use crate::models::ApplicationCloseBehavior;
 use crate::{
     actions::{
-        ActionBeginReady, ActionService, ActionServiceError, ChatRole, RestoredAskConversation,
-        SessionRouteIdentity,
+        ActionBeginReady, ActionService, ActionServiceError, ChatMessage, ChatRole,
+        RestoredAskConversation, SessionRouteIdentity,
     },
     clipboard,
     models::{
@@ -654,14 +654,14 @@ struct ResultSessionMeta {
     /// the original record id so their next turn updates that entry instead of
     /// creating a second one.
     history_id: Option<String>,
-    /// The conversation shown in this window was just deleted from the
-    /// history store. Closing the window must not write it back; the next
-    /// committed answer clears this and starts a fresh record.
+    /// The conversation shown in this window was deleted from the history
+    /// store. The flag stays for this session: saves may only use turns after
+    /// `history_baseline`, so closing/reopening or a model switch cannot
+    /// resurrect the deleted prefix under the fresh id.
     history_deleted: bool,
-    /// The last question was just withdrawn for editing. Until the edited
-    /// question actually produces a committed answer, closing the window
-    /// leaves the stored conversation untouched instead of saving the rewound
-    /// state.
+    /// The last question was withdrawn for editing. The flag stays for this
+    /// session; saves keep the complete rewound thread, but nothing is saved
+    /// until a new assistant turn grows past the retract baseline.
     history_retracted: bool,
     /// Committed message count at the retract/delete point. A save is allowed
     /// only after a new assistant turn grows the conversation past this
@@ -4355,14 +4355,18 @@ pub fn retract_ask_question(
         // Closing the window now must keep the last saved conversation; the
         // edited question is only a draft until it produces a committed
         // answer. Record the post-retract message count as the baseline.
+        // A deleted session keeps its earlier cutoff: retracting a post-delete
+        // turn must not make the pre-delete prefix eligible again.
         meta.history_retracted = true;
-        meta.history_baseline = Some(
-            state
-                .actions
-                .ask_conversation_snapshot(&session_id)
-                .map(|snapshot| snapshot.messages.len())
-                .unwrap_or(0),
-        );
+        if !meta.history_deleted {
+            meta.history_baseline = Some(
+                state
+                    .actions
+                    .ask_conversation_snapshot(&session_id)
+                    .map(|snapshot| snapshot.messages.len())
+                    .unwrap_or(0),
+            );
+        }
         meta.clone()
     };
     Ok(RetractedAskQuestion {
@@ -4487,6 +4491,31 @@ fn request_log_status(status: ActionSnapshotStatus) -> Option<&'static str> {
     }
 }
 
+/// Choose the messages that may be written to a history record. A deleted
+/// session keeps its tombstone for the whole window life, so every save uses
+/// only the post-delete tail; a retracted session saves the full rewound
+/// thread. The system seed is not part of a fresh record, so a baseline of
+/// zero (clear before the first answer) starts at the first user turn.
+fn saveable_history_messages<'a>(
+    messages: &'a [ChatMessage],
+    deleted: bool,
+    baseline: Option<usize>,
+) -> &'a [ChatMessage] {
+    if !deleted {
+        return messages;
+    }
+    let start = baseline.unwrap_or(0).min(messages.len());
+    let tail = &messages[start..];
+    // Start at the first new user turn. This skips the system seed on a
+    // clear-before-first-answer session and also discards an assistant-only
+    // model-switch answer that landed after the delete.
+    let first_user = tail
+        .iter()
+        .position(|message| message.role == ChatRole::User)
+        .unwrap_or(tail.len());
+    &tail[first_user..]
+}
+
 /// Persists the current Ask turns locally. The whole conversation is rewritten
 /// from native messages each time, so restored windows update the original
 /// record instead of appending duplicates. No-op for non-Ask sessions.
@@ -4525,12 +4554,7 @@ fn record_ask_history(app: &AppHandle, state: &RuntimeState, session_id: &str) {
     // A deleted conversation starts a fresh record: do not resurrect the
     // pre-delete turns under the new id. Retract keeps the earlier history and
     // replaces only the withdrawn exchange, so it still saves the full thread.
-    let history_messages = if deleted {
-        let start = baseline.unwrap_or(0).min(snapshot.messages.len());
-        &snapshot.messages[start..]
-    } else {
-        &snapshot.messages
-    };
+    let history_messages = saveable_history_messages(&snapshot.messages, deleted, baseline);
     // A deleted record must restart with a user turn. A model switch on the
     // still-visible old thread can append an assistant without a new question;
     // that must not create an assistant-only fresh record.
@@ -4582,23 +4606,18 @@ fn record_ask_history(app: &AppHandle, state: &RuntimeState, session_id: &str) {
         usage,
         turns,
     };
-    match crate::ask_history::save(
+    if let Err(error) = crate::ask_history::save(
         &crate::ask_history::store_root(&config_dir),
         record,
         &turn_images,
     ) {
-        Ok(()) if resumed => {
-            // The replacement turn reached disk; the tombstone has done its
-            // job. A failed save keeps it set so a later teardown can retry.
-            if let Some(meta) = state.result_sessions.lock().get_mut(session_id) {
-                meta.history_deleted = false;
-                meta.history_retracted = false;
-                meta.history_baseline = None;
-            }
-        }
-        Ok(()) => {}
-        Err(error) => eprintln!("[ask-history] stage=save error={error}"),
+        eprintln!("[ask-history] stage=save error={error}");
     }
+    // Keep the tombstone/baseline for the life of this session. Clearing it
+    // after the first save would let the next close save the still-live old
+    // thread in full. Deleted sessions always slice after the cutoff;
+    // retracted sessions always save the full (rewound) thread. Load/reset
+    // clears both for a different/new conversation.
 }
 
 /// Writes one audit line per finished request: who was asked, how much text and
@@ -7468,5 +7487,67 @@ mod tests {
         // ceiling applies rather than trusting a saved 5000px window.
         assert_eq!(clamp_settings_window_size(500, 300, None), (720, 620));
         assert_eq!(clamp_settings_window_size(5000, 4000, None), (2400, 1600));
+    }
+
+    #[test]
+    fn deleted_history_saves_only_the_post_delete_tail() {
+        let message = |role: ChatRole, content: &str| ChatMessage {
+            role,
+            content: content.to_owned(),
+            images: Vec::new(),
+        };
+        let messages = vec![
+            message(ChatRole::System, "seed"),
+            message(ChatRole::User, "q1"),
+            message(ChatRole::Assistant, "a1"),
+            message(ChatRole::User, "q2"),
+            message(ChatRole::Assistant, "a2"),
+        ];
+        let tail = saveable_history_messages(&messages, true, Some(3));
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[0].role, ChatRole::User);
+        assert_eq!(tail[0].content, "q2");
+        assert_eq!(tail[1].role, ChatRole::Assistant);
+
+        // Clear before the first answer: baseline 0, first message is system.
+        let fresh = vec![
+            message(ChatRole::System, "seed"),
+            message(ChatRole::User, "q1"),
+            message(ChatRole::Assistant, "a1"),
+        ];
+        let tail = saveable_history_messages(&fresh, true, Some(0));
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[0].role, ChatRole::User);
+        assert_eq!(tail[1].role, ChatRole::Assistant);
+
+        // A model switch after delete appends an assistant only; it must be
+        // discarded, and the first later user turn becomes the fresh start.
+        let switched = vec![
+            message(ChatRole::System, "seed"),
+            message(ChatRole::User, "q1"),
+            message(ChatRole::Assistant, "a1"),
+            message(ChatRole::Assistant, "a2"),
+            message(ChatRole::User, "q2"),
+            message(ChatRole::Assistant, "a3"),
+        ];
+        let tail = saveable_history_messages(&switched, true, Some(3));
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[0].role, ChatRole::User);
+        assert_eq!(tail[0].content, "q2");
+        assert_eq!(tail[1].role, ChatRole::Assistant);
+
+        let assistant_only = vec![
+            message(ChatRole::System, "seed"),
+            message(ChatRole::User, "q1"),
+            message(ChatRole::Assistant, "a1"),
+            message(ChatRole::Assistant, "a2"),
+        ];
+        assert!(saveable_history_messages(&assistant_only, true, Some(3)).is_empty());
+
+        // Retract is not a deletion: the full rewound thread is saved.
+        assert_eq!(
+            saveable_history_messages(&messages, false, Some(3)).len(),
+            5
+        );
     }
 }

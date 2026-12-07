@@ -555,10 +555,17 @@ function removeExternalUrlReferences(value: string): string {
 }
 
 function decodeCssEscapes(value: string): string {
-  return value.replace(/\\([0-9a-f]{1,6})\s?/gi, (_match, hex: string) => {
-    const code = Number.parseInt(hex, 16)
-    return Number.isFinite(code) && code > 0 && code <= 0x10ffff
-      ? String.fromCodePoint(code)
-      : ''
-  })
+  return value.replace(
+    /\\(?:([0-9a-f]{1,6})\s?|([^\n\r\f]))/gi,
+    (_match, hex: string | undefined, escaped: string | undefined) => {
+      if (hex) {
+        const code = Number.parseInt(hex, 16)
+        return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : ''
+      }
+      // A backslash before a non-hex character (e.g. u\rl) is that character.
+      return escaped ?? ''
+    }
+  )
 }

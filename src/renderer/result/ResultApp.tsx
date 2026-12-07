@@ -2165,6 +2165,11 @@ function ResultSessionApp({
                   !retracting &&
                   !followUpSubmitting &&
                   preparingRequestId === null &&
+                  // A preparation failure restores its question into the
+                  // composer; editing the previous exchange would discard that
+                  // draft. Treat any composer content as a pending question.
+                  followUpQuestion.trim().length === 0 &&
+                  attachments.length === 0 &&
                   (status === 'completed' || status === 'cancelled' || status === 'error')
                 return (
                   <div

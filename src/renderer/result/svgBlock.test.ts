@@ -151,6 +151,12 @@ describe('renderSvgBlock', () => {
     )
     expect(escaped).not.toBeNull()
     expect(escaped?.html).not.toContain('evil.example')
+
+    const nonHex = renderSvgBlock(
+      svg('<path d="M0 0L10 10" fill="u\\rl(https://evil.example/p.svg#x)"/>')
+    )
+    expect(nonHex).not.toBeNull()
+    expect(nonHex?.html).not.toContain('evil.example')
   })
 
   it('does not rewrite a bare hex fill that happens to match an id', () => {

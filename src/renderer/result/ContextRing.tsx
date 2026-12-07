@@ -42,6 +42,10 @@ export function ContextRing({
     }
     const closeOnEscape = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return
+      // Dismiss only this card. Without consuming the event, the result
+      // window's Escape handler closes the whole window and loses the draft.
+      event.preventDefault()
+      event.stopPropagation()
       setOpen(false)
       triggerRef.current?.focus()
     }

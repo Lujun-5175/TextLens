@@ -1,5 +1,5 @@
 import { fireEvent, render, screen } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { ContextRing } from './ContextRing'
 
@@ -27,11 +27,18 @@ describe('ContextRing', () => {
   it('clamps an over-limit value and closes on Escape', () => {
     render(<ContextRing usedTokens={1_200_000} limitTokens={1_000_000} />)
 
-    fireEvent.click(screen.getByRole('button', { name: '查看上下文容量' }))
+    const trigger = screen.getByRole('button', { name: '查看上下文容量' })
+    fireEvent.click(trigger)
     expect(screen.getByTestId('context-value')).toHaveTextContent('120万/100万（100%）')
     expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '1000000')
 
-    fireEvent.keyDown(document, { key: 'Escape' })
+    // The result window also listens for Escape to close itself; dismissing
+    // this card must consume the event instead of destroying the window.
+    const windowEscape = vi.fn()
+    window.addEventListener('keydown', windowEscape)
+    fireEvent.keyDown(trigger, { key: 'Escape' })
+    expect(windowEscape).not.toHaveBeenCalled()
+    window.removeEventListener('keydown', windowEscape)
     expect(screen.queryByTestId('context-popover')).not.toBeInTheDocument()
   })
 })
