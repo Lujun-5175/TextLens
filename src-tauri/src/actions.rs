@@ -2743,7 +2743,7 @@ fn build_blank_ask_seed_system(action: &ActionDefinition) -> Result<String, Acti
 /// Appended at request time to Explain and Ask, not stored in the editable
 /// action prompts: adding a diagram convention must not force a settings
 /// migration for every existing installation.
-const SVG_DIAGRAM_RULE: &str = "图示规则：仅当关系、流程、结构或几何用文字明显更难说清时，才在回答中插入一个 ```svg 代码块。SVG 必须自包含：包含 viewBox，线条和文字使用 currentColor，背景透明；用 <title> 写一句图题；不要使用脚本、事件属性、foreignObject、<style> 或任何外部资源。标签简短，最多一个图，不要为了配图而配图。";
+const SVG_DIAGRAM_RULE: &str = "图示规则：仅当关系、流程、结构或几何用文字明显更难说清时，才在回答中插入一个 ```svg 代码块。SVG 必须自包含：包含 viewBox，线条和文字使用 currentColor，背景透明；图题和说明放在 <title>/<desc> 里，不要在 SVG 内部再画标题或说明框；不要使用脚本、事件属性、foreignObject、<style> 或任何外部资源。标签简短，最多一个图，不要为了配图而配图。";
 
 fn expand_ask_seed(
     action: &ActionDefinition,

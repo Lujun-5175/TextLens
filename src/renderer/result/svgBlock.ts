@@ -89,10 +89,9 @@ export function renderSvgBlock(source: string): RenderedSvgBlock | null {
     return null
   }
 
-  const parsed = new DOMParser().parseFromString(trimmed, 'image/svg+xml')
-  if (parsed.querySelector('parsererror')) return null
-  const root = parsed.documentElement
-  if (!root || root.localName.toLowerCase() !== 'svg') return null
+  const parsedRoot = parseSvgRoot(trimmed)
+  if (!parsedRoot) return null
+  const root = parsedRoot
 
   // A root without a viewBox cannot scale. Fall back unless numeric
   // width/height can supply one; then drop the fixed dimensions.
@@ -134,6 +133,23 @@ export function renderSvgBlock(source: string): RenderedSvgBlock | null {
 function textOfFirst(root: Element, tag: string): string {
   const node = root.querySelector(tag)
   return (node?.textContent ?? '').replace(/\s+/g, ' ').trim()
+}
+
+/**
+ * Strict XML first: that is the format an SVG document is supposed to be.
+ * Models sometimes duplicate an attribute or leave an unescaped ampersand,
+ * which makes the whole XML document invalid while the HTML parser repairs
+ * it. Recover that case by taking only the <svg> subtree; the caller still
+ * sanitizes and allowlists every node.
+ */
+function parseSvgRoot(source: string): Element | null {
+  const strict = new DOMParser().parseFromString(source, 'image/svg+xml')
+  if (!strict.querySelector('parsererror')) {
+    const root = strict.documentElement
+    return root && root.localName.toLowerCase() === 'svg' ? root : null
+  }
+  const repaired = new DOMParser().parseFromString(source, 'text/html')
+  return repaired.querySelector('svg')
 }
 
 /** SVG lengths in `px` or unitless; percentage/font-relative sizes cannot

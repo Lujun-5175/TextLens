@@ -91,6 +91,19 @@ describe('renderSvgBlock', () => {
     expect(result?.html).toContain('fill="none"')
   })
 
+  it('recovers a duplicate attribute through the HTML parser', () => {
+    const result = renderSvgBlock(
+      '<svg viewBox="0 0 10 10">' +
+        '<defs><marker id="arrow"><path d="M0 0L5 5"/></marker></defs>' +
+        '<rect width="5" height="5" opacity="0.1" opacity="0.2" marker-end="url(#arrow)"/>' +
+        '<script>alert(1)</script></svg>'
+    )
+    expect(result).not.toBeNull()
+    expect(result?.html).toContain('<rect')
+    expect(result?.html).toContain('<marker')
+    expect(result?.html).not.toMatch(/script/i)
+  })
+
   it('rejects payloads over the size limit', () => {
     const huge = svg(`<text>${'x'.repeat(130_000)}</text>`)
     expect(renderSvgBlock(huge)).toBeNull()
