@@ -42,6 +42,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   Sparkles,
@@ -51,8 +52,10 @@ import {
 
 import {
   APP_NAME,
+  DEFAULT_DIAGRAM_PROMPT,
   DEFAULT_OPENAI_BASE_URL,
   DEFAULT_SEARCH_ENGINE_ID,
+  DIAGRAM_PROMPT_LIMIT,
   MAX_ENABLED_ACTIONS,
   PROVIDER_PROTOCOLS,
   RESULT_FONT_SIZE_MAX,
@@ -124,6 +127,7 @@ type SettingsSectionId =
   | 'ball'
   | 'providers'
   | 'actions'
+  | 'diagram'
   | 'history'
   | 'requests'
   | 'language'
@@ -165,6 +169,11 @@ const SETTINGS_SECTIONS: ReadonlyArray<{
     blurb: '决定工具栏显示哪些功能，可拖拽排序；启用的会出现在划词工具栏。'
   },
   {
+    id: 'diagram',
+    label: '图示',
+    blurb: '控制「解释」和「问AI」是否自动插入 SVG 图示，以及绘图的规范；留空即关闭。'
+  },
+  {
     id: 'history',
     label: '历史记录',
     blurb: '本机保存的最近 200 条 AI 结果，可搜索、复制或删除。'
@@ -198,6 +207,7 @@ const SECTION_SEARCH_KEYWORDS: Readonly<Record<SettingsSectionId, string[]>> = {
   ball: ['悬浮球', '小球', '圆形按钮', '球', '尺寸', '全屏', '隐藏'],
   providers: ['api key', '密钥', '服务商', '模型', 'base url', '接口', '连接测试', 'deepseek', 'openai'],
   actions: ['动作', '工具条', '工具栏', '提示词', 'prompt', '问ai', '翻译', '总结', '解释', '润色', '顺序'],
+  diagram: ['图示', '画图', '配图', 'svg', 'diagram', '流程图', '示意', 'prompt', '提示词'],
   history: ['历史', '记录', '复制', '删除', '搜索', '结果'],
   requests: ['请求', '日志', 'token', '用量', '失败', '审计'],
   language: ['语言', '翻译方向', '反向翻译', '中英', 'locale'],
@@ -2121,6 +2131,58 @@ export function SettingsApp(): JSX.Element {
             </div>
           )}
         </DndContext>
+      </section>
+          )}
+
+          {activeSectionId === 'diagram' && (
+      <section className="settings-section settings-section--enter" aria-labelledby="diagram-title">
+        <div className="section-heading">
+          <div>
+            <h2 id="diagram-title">{activeMeta.label}</h2>
+            <p>{activeMeta.blurb}</p>
+          </div>
+          <span className="settings-tip__label">保存后生效</span>
+        </div>
+        <div className="settings-card">
+          <label className="field field--wide">
+            <span className="field__label">图示规则</span>
+            <textarea
+              className="control diagram-prompt-input"
+              aria-label="图示规则"
+              data-field-error="diagramPrompt"
+              value={draft.diagramPrompt}
+              rows={10}
+              maxLength={DIAGRAM_PROMPT_LIMIT}
+              spellCheck={false}
+              onChange={(event) => changeDraft((current) => ({
+                ...current,
+                diagramPrompt: event.target.value
+              }))}
+            />
+            <span className="field__hint">
+              追加到「解释」和「问AI」的请求；清空后不再提示模型画图。恢复默认只改草稿，保存后生效。
+            </span>
+            {fieldError?.field === 'diagramPrompt' && (
+              <span className="field-error" role="alert">{fieldError.message}</span>
+            )}
+          </label>
+          <div className="diagram-prompt-footer">
+            <button
+              className="button button--ghost"
+              type="button"
+              onClick={() => changeDraft((current) => ({
+                ...current,
+                diagramPrompt: DEFAULT_DIAGRAM_PROMPT
+              }))}
+              disabled={draft.diagramPrompt === DEFAULT_DIAGRAM_PROMPT}
+            >
+              <RotateCcw size={14} />恢复默认
+            </button>
+            <span className="field__hint">
+              {draft.diagramPrompt.length} / {DIAGRAM_PROMPT_LIMIT}
+            </span>
+          </div>
+        </div>
       </section>
           )}
 

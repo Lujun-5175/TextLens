@@ -705,6 +705,21 @@ textarea.control::-webkit-scrollbar-thumb:hover,
   grid-column: 1 / -1;
 }
 
+.diagram-prompt-input {
+  min-height: 190px;
+  line-height: 1.55;
+  resize: vertical;
+}
+
+.diagram-prompt-footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 12px;
+}
+
 .key-control {
   display: flex;
   align-items: center;

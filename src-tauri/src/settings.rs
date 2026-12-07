@@ -21,15 +21,15 @@ use crate::local_secrets::LocalEncryptedStore;
 use crate::models::{
     ActionDefinition, ActionKind, AppSettings, CreateProviderInput, Locale, ProviderConfig,
     ProviderModel, PublicSettings, ResultDismissMode, SettingsUpdate, TranslationSettings,
-    UpdateProviderInput, WindowSize, DEFAULT_ASK_PROMPT, DEFAULT_EXPLAIN_PROMPT,
-    DEFAULT_PROVIDER_ID, DEFAULT_REFINE_PROMPT, DEFAULT_SUMMARY_PROMPT, DEFAULT_TRANSLATE_PROMPT,
-    LEGACY_V11_CONCISE_EXPLAIN_PROMPT, LEGACY_V11_CONCISE_TRANSLATE_PROMPT,
-    LEGACY_V11_EXPLAIN_PROMPT, LEGACY_V11_SUMMARY_PROMPT, LEGACY_V11_TIGHT_EXPLAIN_PROMPT,
-    LEGACY_V11_TRANSLATE_PROMPT, LEGACY_V13_EXPLAIN_PROMPT, LEGACY_V13_TRANSLATE_PROMPT,
-    LEGACY_V3_EXPLAIN_PROMPT, LEGACY_V3_REFINE_PROMPT, LEGACY_V3_SUMMARY_PROMPT,
-    LEGACY_V3_TRANSLATE_PROMPT, LEGACY_V4_EXPLAIN_PROMPT, LEGACY_V4_REFINE_PROMPT,
-    LEGACY_V4_SUMMARY_PROMPT, LEGACY_V4_TRANSLATE_PROMPT, LEGACY_V5_TRANSLATE_PROMPT,
-    SETTINGS_VERSION,
+    UpdateProviderInput, WindowSize, DEFAULT_ASK_PROMPT, DEFAULT_DIAGRAM_PROMPT,
+    DEFAULT_EXPLAIN_PROMPT, DEFAULT_PROVIDER_ID, DEFAULT_REFINE_PROMPT, DEFAULT_SUMMARY_PROMPT,
+    DEFAULT_TRANSLATE_PROMPT, LEGACY_V11_CONCISE_EXPLAIN_PROMPT,
+    LEGACY_V11_CONCISE_TRANSLATE_PROMPT, LEGACY_V11_EXPLAIN_PROMPT, LEGACY_V11_SUMMARY_PROMPT,
+    LEGACY_V11_TIGHT_EXPLAIN_PROMPT, LEGACY_V11_TRANSLATE_PROMPT, LEGACY_V13_EXPLAIN_PROMPT,
+    LEGACY_V13_TRANSLATE_PROMPT, LEGACY_V3_EXPLAIN_PROMPT, LEGACY_V3_REFINE_PROMPT,
+    LEGACY_V3_SUMMARY_PROMPT, LEGACY_V3_TRANSLATE_PROMPT, LEGACY_V4_EXPLAIN_PROMPT,
+    LEGACY_V4_REFINE_PROMPT, LEGACY_V4_SUMMARY_PROMPT, LEGACY_V4_TRANSLATE_PROMPT,
+    LEGACY_V5_TRANSLATE_PROMPT, SETTINGS_VERSION,
 };
 
 const SECRET_ACCOUNT_PREFIX: &str = "provider-api-key:";
@@ -463,6 +463,9 @@ impl SettingsRepository {
             if let Some(value) = update.selection_capture {
                 settings.selection_capture = value;
             }
+            if let Some(value) = update.diagram_prompt {
+                settings.diagram_prompt = value;
+            }
             if let Some(value) = update.providers {
                 settings.providers = value;
             }
@@ -491,6 +494,7 @@ impl SettingsRepository {
                 application: public.application,
                 filter: public.filter,
                 selection_capture: public.selection_capture,
+                diagram_prompt: public.diagram_prompt,
                 providers: public
                     .providers
                     .into_iter()
@@ -935,6 +939,7 @@ fn load_settings(path: &Path) -> Result<LoadedSettings, SettingsError> {
         let missing_result_defaults = value.pointer("/result/dismissMode").is_none()
             || value.pointer("/result/fontSize").is_none();
         let missing_application_defaults = value.pointer("/application/closeBehavior").is_none();
+        let missing_diagram_prompt = value.get("diagramPrompt").is_none();
         let had_legacy_search_fields = value.pointer("/searchEngines").is_some()
             || value.pointer("/activeSearchEngineId").is_some()
             || value.pointer("/searchEngine").is_some()
@@ -951,6 +956,7 @@ fn load_settings(path: &Path) -> Result<LoadedSettings, SettingsError> {
             .map_err(SettingsError::Validation)?;
         let must_persist = missing_result_defaults
             || missing_application_defaults
+            || missing_diagram_prompt
             || had_legacy_search_fields
             || had_quote_action
             || normalized != persisted_settings;
@@ -1301,6 +1307,7 @@ fn migrate_v1(value: serde_json::Value) -> Result<LoadedSettings, SettingsError>
         application: Default::default(),
         filter: Default::default(),
         selection_capture: Default::default(),
+        diagram_prompt: DEFAULT_DIAGRAM_PROMPT.to_owned(),
         providers: vec![provider],
         actions,
     };
@@ -3092,6 +3099,78 @@ mod tests {
         assert_eq!(
             reopened.get_settings().application.close_behavior,
             crate::models::ApplicationCloseBehavior::Quit
+        );
+    }
+
+    #[test]
+    fn diagram_prompt_update_round_trips_and_can_be_cleared() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let repository =
+            SettingsRepository::with_secret_store(&path, Arc::new(MemorySecrets::default()))
+                .unwrap();
+
+        let saved = repository
+            .update(SettingsUpdate {
+                diagram_prompt: Some("  只画时序图  ".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(saved.diagram_prompt, "只画时序图");
+
+        drop(repository);
+        let reopened =
+            SettingsRepository::with_secret_store(&path, Arc::new(MemorySecrets::default()))
+                .unwrap();
+        assert_eq!(reopened.get_settings().diagram_prompt, "只画时序图");
+
+        let cleared = reopened
+            .update(SettingsUpdate {
+                diagram_prompt: Some("   ".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(cleared.diagram_prompt, "");
+
+        let too_long = "x".repeat(crate::models::DIAGRAM_PROMPT_LIMIT + 1);
+        assert!(reopened
+            .update(SettingsUpdate {
+                diagram_prompt: Some(too_long),
+                ..Default::default()
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn current_settings_without_a_diagram_prompt_load_the_default() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let repository =
+            SettingsRepository::with_secret_store(&path, Arc::new(MemorySecrets::default()))
+                .unwrap();
+        drop(repository);
+
+        let mut payload: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        payload
+            .as_object_mut()
+            .unwrap()
+            .remove("diagramPrompt")
+            .expect("fresh settings contain a diagram prompt");
+        fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
+
+        let reopened =
+            SettingsRepository::with_secret_store(&path, Arc::new(MemorySecrets::default()))
+                .unwrap();
+        assert_eq!(
+            reopened.get_settings().diagram_prompt,
+            crate::models::DEFAULT_DIAGRAM_PROMPT
+        );
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            persisted["diagramPrompt"],
+            crate::models::DEFAULT_DIAGRAM_PROMPT
         );
     }
 

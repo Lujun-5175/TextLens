@@ -109,6 +109,7 @@ export type SettingsFieldError =
   | 'captureShortcut'
   | 'actions'
   | 'filter'
+  | 'diagramPrompt'
   | `provider:${string}:baseUrl`
   | `provider:${string}:name`
   | `provider:${string}:models`
@@ -132,6 +133,7 @@ export function fieldForIssuePath(
   const [head, index, ...rest] = path
   if (head === 'translate') return 'translation'
   if (head === 'captureShortcut') return 'captureShortcut'
+  if (head === 'diagramPrompt') return 'diagramPrompt'
   if (head === 'actions') {
     if (typeof index !== 'number') return 'actions'
     const action = actions[index]
@@ -357,6 +359,7 @@ export function buildSettingsUpdate(settings: PublicSettings):
     trigger: settings.trigger,
     application: settings.application,
     filter: settings.filter,
+    diagramPrompt: settings.diagramPrompt,
     selectionCapture: {
       defaultStrategy: settings.selectionCapture.defaultStrategy,
       applications: settings.selectionCapture.applications.map((rule) => ({

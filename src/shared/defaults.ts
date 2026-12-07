@@ -34,6 +34,11 @@ import {
   searchEngineIdSchema
 } from './schemas'
 
+/** Appended at request time to Explain and Ask. Empty disables diagrams.
+ * Keep in sync with `DEFAULT_DIAGRAM_PROMPT` in `src-tauri/src/models.rs`. */
+export const DEFAULT_DIAGRAM_PROMPT =
+  '图示规则：用户要求画图，或曲线/均衡、流程/管道、层次/树、时序/并发、分布/对比等关系用图明显更易理解时，插入最多一个完整的 ```svg 代码块；纯定义、列表、简单事实或用户要求纯文字时不画。SVG 必须静态、自包含、根节点含 viewBox 且完整闭合；画布参考 560×360，按内容调整并留足边距，字号 16–20，线宽 1.5–2.5。背景透明，轴、文字、箭头用 currentColor；可用 1–3 种中等明度的强调色（如 #4f8ef7、#d9822b、#4f9e6a），虚线表示参考线或变化，半透明填充（fill-opacity 约 0.2）区分区域。图题只写 <title>（≤20 字），图注只写 <desc>（≤60 字），图内不要再画标题框或说明框。禁止脚本、事件属性、style、foreignObject、image、use、动画、filter 和任何外部资源，只允许内部 #id 引用。源码尽量控制在 4000 字符内。先定语义关系（谁指向谁、在哪里汇合），再定节点分层和坐标，最后写 SVG，不要边写边改结构。流程图按“输入→分支→各分支结果→汇聚→后续”从左到右分层，汇聚节点在分支之后单独成列，连线只连相邻层，禁止跨层直连、绕过中间节点或留下孤立节点；除起点和终点外，每个节点至少一条入边和一条出边，不能有死胡同。数学图核对形状、斜率、交点和区域；时序图核对顺序与因果。输出前逐条检查连线的起点、终点、方向与汇合关系，以及围栏闭合、标签不重叠不越界、四周无多余留白；放不下就简化，不要画错。不要编造数据，图示只用于辅助解释。'
+
 export const DEFAULT_ACTION_PROMPTS = Object.freeze({
   translate: `你是专业的多语言译者。只将 <translate_input> 内的自然语言内容翻译为 ${TARGET_LANGUAGE_PLACEHOLDER}。
 
@@ -294,6 +299,7 @@ export const DEFAULT_APP_SETTINGS: Readonly<AppSettings> = Object.freeze(
     application: DEFAULT_APPLICATION_SETTINGS,
     filter: DEFAULT_FILTER_SETTINGS,
     selectionCapture: DEFAULT_SELECTION_CAPTURE_SETTINGS,
+    diagramPrompt: DEFAULT_DIAGRAM_PROMPT,
     providers: [
       {
         id: DEFAULT_PROVIDER_ID,
@@ -323,6 +329,7 @@ export function toPublicSettings(settings: AppSettings): PublicSettings {
     application: settings.application,
     filter: settings.filter,
     selectionCapture: settings.selectionCapture,
+    diagramPrompt: settings.diagramPrompt,
     providers: settings.providers.map(({ apiKey, ...provider }) => ({
       ...provider,
       keyConfigured: apiKey.trim().length > 0
@@ -702,6 +709,10 @@ function migrateLegacyCommon(input: UnknownRecord) {
     application: input.application ?? defaults.application,
     filter: input.filter ?? defaults.filter,
     selectionCapture: input.selectionCapture ?? defaults.selectionCapture,
+    diagramPrompt:
+      typeof input.diagramPrompt === 'string'
+        ? input.diagramPrompt
+        : DEFAULT_DIAGRAM_PROMPT,
     actions: withSearch.actions as ActionDefinition[],
     ai
   }
@@ -715,9 +726,17 @@ function rejectNewerSettingsVersion(version: unknown): void {
   }
 }
 
+function withDiagramPromptDefault(candidate: UnknownRecord): UnknownRecord {
+  return typeof candidate.diagramPrompt === 'string'
+    ? candidate
+    : { ...candidate, diagramPrompt: DEFAULT_DIAGRAM_PROMPT }
+}
+
 /** Converts persisted internal settings into the current version. */
 export function migrateAppSettings(input: unknown): AppSettings {
-  const candidate = migrateTranslationSettingsCandidate(asRecord(input))
+  const candidate = withDiagramPromptDefault(
+    migrateTranslationSettingsCandidate(asRecord(input))
+  )
   rejectNewerSettingsVersion(candidate.version)
   if (
     candidate.version === SETTINGS_VERSION ||
@@ -760,7 +779,9 @@ export function migrateAppSettings(input: unknown): AppSettings {
 
 /** Converts a persisted public payload; API key material is never accepted or returned. */
 export function migratePublicSettings(input: unknown): PublicSettings {
-  const candidate = migrateTranslationSettingsCandidate(asRecord(input))
+  const candidate = withDiagramPromptDefault(
+    migrateTranslationSettingsCandidate(asRecord(input))
+  )
   rejectNewerSettingsVersion(candidate.version)
   if (
     candidate.version === SETTINGS_VERSION ||

@@ -9,6 +9,7 @@ import {
   DEFAULT_ACTIONS,
   DEFAULT_ACTION_PROMPTS,
   DEFAULT_APP_SETTINGS,
+  DEFAULT_DIAGRAM_PROMPT,
   DEFAULT_PROVIDER_ID,
   DEFAULT_SELECTION_CAPTURE_SETTINGS,
   DEFAULT_PUBLIC_SETTINGS,
@@ -469,6 +470,14 @@ describe('settings schemas and defaults', () => {
       result: { ...DEFAULT_APP_SETTINGS.result, dismissMode: 'manual' }
     })
     expect(current.result.dismissMode).toBe('manual')
+  })
+
+  it('defaults the diagram prompt for settings written before it existed', () => {
+    const { diagramPrompt: _missingInternal, ...legacyInternal } = DEFAULT_APP_SETTINGS
+    expect(migrateAppSettings(legacyInternal).diagramPrompt).toBe(DEFAULT_DIAGRAM_PROMPT)
+
+    const { diagramPrompt: _missingPublic, ...legacyPublic } = DEFAULT_PUBLIC_SETTINGS
+    expect(migratePublicSettings(legacyPublic).diagramPrompt).toBe(DEFAULT_DIAGRAM_PROMPT)
   })
 
   it('preserves v2 providers, models and actions during migration', () => {

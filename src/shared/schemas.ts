@@ -5,6 +5,7 @@ import {
   AI_TEXT_LIMIT,
   BUILTIN_SEARCH_ENGINE_IDS,
   DEFAULT_RESULT_FONT_SIZE,
+  DIAGRAM_PROMPT_LIMIT,
   DEFAULT_SELECTION_CAPTURE_SETTINGS,
   MAX_ACTIONS,
   MAX_CUSTOM_ACTIONS,
@@ -616,6 +617,11 @@ export const selectionCaptureSettingsSchema = z
   })
 export type SelectionCaptureSettings = z.infer<typeof selectionCaptureSettingsSchema>
 
+const diagramPromptSchema = z.string().refine(
+  (value) => hasAtMostUnicodeScalars(value, DIAGRAM_PROMPT_LIMIT),
+  `图示规则最多包含 ${DIAGRAM_PROMPT_LIMIT} 个字符`
+)
+
 const commonSettingsShape = {
   version: z.literal(SETTINGS_VERSION),
   enabled: z.boolean(),
@@ -632,6 +638,7 @@ const commonSettingsShape = {
     defaultStrategy: DEFAULT_SELECTION_CAPTURE_SETTINGS.defaultStrategy,
     applications: DEFAULT_SELECTION_CAPTURE_SETTINGS.applications.map((rule) => ({ ...rule }))
   }),
+  diagramPrompt: diagramPromptSchema,
   actions: actionsSchema
 } as const
 
@@ -693,6 +700,7 @@ export const settingsUpdateSchema = z
   application: applicationSettingsSchema.optional(),
   filter: filterSettingsSchema.optional(),
   selectionCapture: selectionCaptureSettingsSchema.optional(),
+  diagramPrompt: diagramPromptSchema.optional(),
     providers: providersArraySchema(providerMetadataSchema).optional(),
     actions: actionsSchema.optional()
   })

@@ -910,7 +910,7 @@ impl ActionService {
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| ActionServiceError::Validation("请先为服务商保存 API Key".to_owned()))?;
         let ask_system = if allow_empty_text {
-            build_blank_ask_seed_system(action)?
+            build_blank_ask_seed_system(action, &settings)?
         } else {
             build_ask_seed_system(action, &request.text, &settings)?
         };
@@ -1101,7 +1101,7 @@ impl ActionService {
                 resolve_route(&settings, action, provider_id, model_id)
             })?;
         let ask_system = if restored.ask_system.trim().is_empty() {
-            build_blank_ask_seed_system(action)?
+            build_blank_ask_seed_system(action, &settings)?
         } else {
             restored.ask_system
         };
@@ -1284,7 +1284,7 @@ impl ActionService {
             .ok_or_else(|| ActionServiceError::Validation("请先为动作选择模型".to_owned()))?;
         let route = resolve_route(&settings, action, provider_id, model_id)?;
         let ask_system = if source_text.trim().is_empty() {
-            build_blank_ask_seed_system(action)?
+            build_blank_ask_seed_system(action, &settings)?
         } else {
             build_ask_seed_system(action, source_text, &settings)?
         };
@@ -2677,8 +2677,11 @@ fn build_prompt(
         ));
     }
     if action.kind == ActionKind::Explain {
-        system.push_str("\n\n");
-        system.push_str(SVG_DIAGRAM_RULE);
+        let diagram_prompt = settings.diagram_prompt.trim();
+        if !diagram_prompt.is_empty() {
+            system.push_str("\n\n");
+            system.push_str(diagram_prompt);
+        }
     }
     Ok(BuiltPrompt {
         system,
@@ -2721,9 +2724,9 @@ fn build_follow_up_messages(
 fn build_ask_seed_system(
     action: &ActionDefinition,
     text: &str,
-    _settings: &AppSettings,
+    settings: &AppSettings,
 ) -> Result<String, ActionServiceError> {
-    expand_ask_seed(action, text, "")
+    expand_ask_seed(action, text, "", settings)
 }
 
 /// Appended to the user's own Ask prompt for an orb-opened session.
@@ -2736,19 +2739,18 @@ fn build_ask_seed_system(
 const BLANK_ASK_NOTE: &str =
     "注意：本轮用户没有划词选区，<selection> 为空。请直接回答用户的问题，不要要求用户补充选中文本。";
 
-fn build_blank_ask_seed_system(action: &ActionDefinition) -> Result<String, ActionServiceError> {
-    expand_ask_seed(action, "", BLANK_ASK_NOTE)
+fn build_blank_ask_seed_system(
+    action: &ActionDefinition,
+    settings: &AppSettings,
+) -> Result<String, ActionServiceError> {
+    expand_ask_seed(action, "", BLANK_ASK_NOTE, settings)
 }
-
-/// Appended at request time to Explain and Ask, not stored in the editable
-/// action prompts: adding a diagram convention must not force a settings
-/// migration for every existing installation.
-const SVG_DIAGRAM_RULE: &str = "图示规则：用户要求画图，或曲线/均衡、流程/管道、层次/树、时序/并发、分布/对比等关系用图明显更易理解时，插入最多一个完整的 ```svg 代码块；纯定义、列表、简单事实或用户要求纯文字时不画。SVG 必须静态、自包含、根节点含 viewBox 且完整闭合；画布参考 560×360，按内容调整并留足边距，字号 16–20，线宽 1.5–2.5。背景透明，轴、文字、箭头用 currentColor；可用 1–3 种中等明度的强调色（如 #4f8ef7、#d9822b、#4f9e6a），虚线表示参考线或变化，半透明填充（fill-opacity 约 0.2）区分区域。图题只写 <title>（≤20 字），图注只写 <desc>（≤60 字），图内不要再画标题框或说明框。禁止脚本、事件属性、style、foreignObject、image、use、动画、filter 和任何外部资源，只允许内部 #id 引用。源码尽量控制在 4000 字符内。先定语义关系（谁指向谁、在哪里汇合），再定节点分层和坐标，最后写 SVG，不要边写边改结构。流程图按“输入→分支→各分支结果→汇聚→后续”从左到右分层，汇聚节点在分支之后单独成列，连线只连相邻层，禁止跨层直连、绕过中间节点或留下孤立节点；除起点和终点外，每个节点至少一条入边和一条出边，不能有死胡同。数学图核对形状、斜率、交点和区域；时序图核对顺序与因果。输出前逐条检查连线的起点、终点、方向与汇合关系，以及围栏闭合、标签不重叠不越界、四周无多余留白；放不下就简化，不要画错。不要编造数据，图示只用于辅助解释。";
 
 fn expand_ask_seed(
     action: &ActionDefinition,
     text: &str,
     note: &str,
+    settings: &AppSettings,
 ) -> Result<String, ActionServiceError> {
     validate_request_text(text)?;
     let prompt = action
@@ -2764,8 +2766,11 @@ fn expand_ask_seed(
         system.push('\n');
         system.push_str(note);
     }
-    system.push('\n');
-    system.push_str(SVG_DIAGRAM_RULE);
+    let diagram_prompt = settings.diagram_prompt.trim();
+    if !diagram_prompt.is_empty() {
+        system.push('\n');
+        system.push_str(diagram_prompt);
+    }
     if system.chars().count() > AI_PROMPT_LIMIT {
         return Err(ActionServiceError::Validation(format!(
             "展开后的提示词超过 {AI_PROMPT_LIMIT} 个字符的上限"
@@ -4316,8 +4321,40 @@ mod tests {
             .unwrap();
         let seeded = build_ask_seed_system(ask, "source", &settings).unwrap();
         assert!(seeded.contains("```svg"));
-        let blank = build_blank_ask_seed_system(ask).unwrap();
+        let blank = build_blank_ask_seed_system(ask, &settings).unwrap();
         assert!(blank.contains("```svg"));
+    }
+
+    #[test]
+    fn diagram_prompt_is_editable_and_can_be_disabled() {
+        let mut settings = AppSettings::default();
+        let explain = settings
+            .actions
+            .iter()
+            .find(|action| action.kind == ActionKind::Explain)
+            .cloned()
+            .unwrap();
+        let ask = settings
+            .actions
+            .iter()
+            .find(|action| action.kind == ActionKind::Ask)
+            .cloned()
+            .unwrap();
+
+        settings.diagram_prompt = "只画时序图".to_owned();
+        let built = build_prompt(&explain, "source", &settings, None, "request-diagram").unwrap();
+        assert!(built.system.contains("只画时序图"));
+        assert!(!built.system.contains("流程图按"));
+        let seeded = build_ask_seed_system(&ask, "source", &settings).unwrap();
+        assert!(seeded.contains("只画时序图"));
+
+        settings.diagram_prompt.clear();
+        let built = build_prompt(&explain, "source", &settings, None, "request-diagram").unwrap();
+        assert!(!built.system.contains("```svg"));
+        let seeded = build_ask_seed_system(&ask, "source", &settings).unwrap();
+        assert!(!seeded.contains("```svg"));
+        let blank = build_blank_ask_seed_system(&ask, &settings).unwrap();
+        assert!(!blank.contains("```svg"));
     }
 
     #[test]
@@ -4581,7 +4618,7 @@ mod tests {
         let seeded = build_ask_seed_system(action, "选中的句子", &settings).unwrap();
         assert!(seeded.contains("选中的句子"));
 
-        let blank = build_blank_ask_seed_system(action).unwrap();
+        let blank = build_blank_ask_seed_system(action, &settings).unwrap();
         assert!(!blank.contains(TEXT_PLACEHOLDER));
         assert!(!blank.contains("选中的句子"));
         // The persona/rules survive; only the context block is empty.
@@ -5214,6 +5251,7 @@ mod tests {
                 .iter()
                 .find(|action| action.id == ask_id)
                 .unwrap(),
+            &settings,
         )
         .unwrap();
 

@@ -3,6 +3,7 @@ import { StrictMode } from 'react'
 
 import {
   DEFAULT_ACTION_PROMPTS,
+  DEFAULT_DIAGRAM_PROMPT,
   DEFAULT_PROVIDER_ID,
   DEFAULT_PUBLIC_SETTINGS,
   type PublicSettings,
@@ -218,6 +219,30 @@ describe('SettingsApp provider deletion', () => {
     expect(await screen.findByRole('heading', { name: '工具栏动作' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '工具栏动作' })).toHaveAttribute('aria-current', 'page')
     await waitFor(() => expect(scrollIntoView).toHaveBeenCalled())
+  })
+
+  it('edits and restores the diagram prompt', async () => {
+    const updateSettings = vi.fn(async (update: SettingsUpdate): Promise<PublicSettings> => ({
+      ...DEFAULT_PUBLIC_SETTINGS,
+      diagramPrompt: update.diagramPrompt ?? DEFAULT_PUBLIC_SETTINGS.diagramPrompt
+    }))
+    installDefaultBridge({ updateSettings })
+    render(<SettingsApp />)
+
+    await goToSettingsSection('图示')
+    const textarea = await screen.findByRole('textbox', { name: '图示规则' })
+    expect(textarea).toHaveValue(DEFAULT_DIAGRAM_PROMPT)
+
+    fireEvent.change(textarea, { target: { value: '只画时序图' } })
+    expect(textarea).toHaveValue('只画时序图')
+    fireEvent.click(screen.getByRole('button', { name: '恢复默认' }))
+    expect(textarea).toHaveValue(DEFAULT_DIAGRAM_PROMPT)
+
+    fireEvent.change(textarea, { target: { value: '只画时序图' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存设置' }))
+
+    await waitFor(() => expect(updateSettings).toHaveBeenCalledTimes(1))
+    expect(updateSettings.mock.calls[0]?.[0].diagramPrompt).toBe('只画时序图')
   })
 
   it('shows and persists the Windows close behavior without a settings-page quit button', async () => {
