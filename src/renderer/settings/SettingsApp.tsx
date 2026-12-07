@@ -2134,21 +2134,6 @@ export function SettingsApp(): JSX.Element {
             </div>
           )}
         </DndContext>
-        <div className="settings-card diagram-entry-card">
-          <div>
-            <span className="field__label">图示规则</span>
-            <p className="field__hint">
-              控制「解释」和「问AI」是否自动插入 SVG；当前{draft.diagramPrompt.trim() ? '已启用' : '已关闭'}。
-            </p>
-          </div>
-          <button
-            className="button button--ghost"
-            type="button"
-            onClick={() => setActiveSection('diagram')}
-          >
-            <Pencil size={14} />编辑图示规则
-          </button>
-        </div>
       </section>
           )}
 

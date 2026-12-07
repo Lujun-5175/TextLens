@@ -69,6 +69,8 @@ import {
   transcriptToPlainText,
   type TranscriptTurn
 } from './conversationTranscript'
+import { ContextRing } from './ContextRing'
+import { estimateContextUsage, MODEL_CONTEXT_WINDOW_TOKENS } from './contextUsage'
 import { ResultOutput, stripLeadingBlankLines } from './ResultOutput'
 import {
   MAX_ATTACHMENTS,
@@ -1310,6 +1312,38 @@ function ResultSessionApp({
       ? requestUsage.usage
       : null
 
+  // Keep the last computed value while a request streams: the in-flight answer
+  // is output, not input, and walking the growing transcript on every delta
+  // would be wasted work. The value refreshes when the request settles.
+  const contextUsageRef = useRef<ReturnType<typeof estimateContextUsage> | null>(null)
+  const contextUsage = useMemo(() => {
+    if (!isAsk) {
+      contextUsageRef.current = null
+      return null
+    }
+    if (status === 'streaming') return contextUsageRef.current
+    const next = estimateContextUsage({
+      usageInputTokens: requestUsage?.requestId === requestId
+        ? requestUsage.usage.inputTokens
+        : undefined,
+      turns,
+      draft: followUpQuestion,
+      draftAttachmentCount: attachments.length,
+      questionRetracted
+    })
+    contextUsageRef.current = next
+    return next
+  }, [
+    attachments.length,
+    followUpQuestion,
+    isAsk,
+    questionRetracted,
+    requestId,
+    requestUsage,
+    status,
+    turns
+  ])
+
   const consumeBootstrap = useCallback(async (
     start: () => Promise<ResultSessionSnapshot | null>,
     isDisposed: () => boolean
@@ -2194,6 +2228,13 @@ function ResultSessionApp({
               className={`result-composer ${attachments.length > 0 ? 'result-composer--attached' : ''}`}
               data-disabled={followUpDisabled || undefined}
             >
+              {isAsk && contextUsage && (
+                <ContextRing
+                  usedTokens={contextUsage.tokens}
+                  limitTokens={MODEL_CONTEXT_WINDOW_TOKENS}
+                  source={contextUsage.source}
+                />
+              )}
               {attachments.length > 0 && (
                 <div className="result-composer__attachments" aria-label="已附带的截图">
                   {attachments.map((draft) => (

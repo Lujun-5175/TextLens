@@ -230,7 +230,8 @@ describe('SettingsApp provider deletion', () => {
     render(<SettingsApp />)
 
     await goToSettingsSection('工具栏动作')
-    fireEvent.click(await screen.findByRole('button', { name: '编辑图示规则' }))
+    expect(screen.queryByRole('button', { name: '编辑图示规则' })).not.toBeInTheDocument()
+    await goToSettingsSection('图示规则')
     const textarea = await screen.findByRole('textbox', { name: '图示规则' })
     expect(screen.getByRole('button', { name: '图示规则' })).toHaveAttribute('aria-current', 'page')
     expect(textarea).toHaveValue(DEFAULT_DIAGRAM_PROMPT)

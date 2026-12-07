@@ -1532,6 +1532,7 @@ body,
    22px rather than 1.5em: a font-size change then cannot make the field taller
    than the buttons next to it. */
 .result-composer {
+  position: relative;
   display: flex;
   flex: 1 1 220px;
   gap: 8px;
@@ -1542,6 +1543,119 @@ body,
   background: var(--surface-solid);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
+}
+
+/* A context meter floats just above the composer; hovering or focusing the
+   ring reveals one compact card without changing the footer's layout. */
+.result-context {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 8px;
+  z-index: var(--z-popover);
+}
+
+.result-context__trigger {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  border-radius: 50%;
+}
+
+.result-context__trigger:hover,
+.result-context__trigger:focus-visible {
+  color: var(--text-secondary);
+  background: var(--surface-muted);
+}
+
+.result-context__trigger:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.result-context__ring {
+  display: block;
+  width: 18px;
+  height: 18px;
+}
+
+.result-context__track {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.5;
+  opacity: 0.28;
+}
+
+.result-context__progress {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+}
+
+.result-context__popover {
+  position: absolute;
+  bottom: calc(100% - 2px);
+  left: 0;
+  width: 260px;
+  padding: 12px 14px;
+  background: var(--surface-solid);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sm);
+  animation: result-context-in 120ms ease-out;
+}
+
+@keyframes result-context-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.result-context__head {
+  display: flex;
+  gap: 12px;
+  align-items: baseline;
+  justify-content: space-between;
+  font-size: var(--text-sm);
+}
+
+.result-context__head > span:first-child {
+  color: var(--text);
+  font-weight: var(--weight-medium);
+}
+
+.result-context__value {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.result-context__bar {
+  height: 6px;
+  margin-top: 10px;
+  overflow: hidden;
+  background: var(--surface-muted);
+  border-radius: var(--radius-pill);
+}
+
+.result-context__bar-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  border-radius: inherit;
+  transition: width 160ms ease;
 }
 
 /* The field and its send button; a wrapper lets chips sit above them inside

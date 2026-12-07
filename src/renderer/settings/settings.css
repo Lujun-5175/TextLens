@@ -771,19 +771,6 @@ textarea.control::-webkit-scrollbar-thumb:hover,
   align-items: center;
 }
 
-.diagram-entry-card {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px;
-  align-items: center;
-  justify-content: space-between;
-  margin-top: 16px;
-}
-
-.diagram-entry-card p {
-  margin: 4px 0 0;
-}
-
 .key-control {
   display: flex;
   align-items: center;

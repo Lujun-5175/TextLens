@@ -1,0 +1,102 @@
+/** The subset of a transcript turn the estimator needs. */
+export interface ContextTurn {
+  role: 'user' | 'assistant'
+  content: string
+  attachments?: readonly string[]
+}
+
+/**
+ * DeepSeek-V4.1-Flash is configured with a 1M-token window on this machine.
+ * A per-model contextWindow setting can replace this constant later; until
+ * then the ring is explicitly an estimate, not a provider guarantee.
+ */
+export const MODEL_CONTEXT_WINDOW_TOKENS = 1_000_000
+
+/** Provider-specific vision accounting is opaque; this is a rough allowance. */
+export const IMAGE_TOKEN_ESTIMATE = 1_000
+
+const CJK_CHARACTER =
+  /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]/u
+
+export interface ContextUsage {
+  tokens: number
+  source: 'usage' | 'estimate'
+}
+
+export interface ContextUsageInput {
+  usageInputTokens?: number
+  turns: ReadonlyArray<ContextTurn>
+  draft: string
+  draftAttachmentCount: number
+  questionRetracted?: boolean
+}
+
+/**
+ * A deliberately simple, conservative estimator: one token per CJK character
+ * and one token per four other non-whitespace characters. When the provider
+ * has reported input tokens we anchor on that exact value instead.
+ */
+export function estimateTokenCount(text: string): number {
+  let cjk = 0
+  let other = 0
+  for (const character of text) {
+    if (/\s/u.test(character)) continue
+    if (CJK_CHARACTER.test(character)) cjk += 1
+    else other += 1
+  }
+  return Math.ceil(cjk + other / 4)
+}
+
+export function estimateContextUsage({
+  usageInputTokens,
+  turns,
+  draft,
+  draftAttachmentCount,
+  questionRetracted
+}: ContextUsageInput): ContextUsage {
+  const draftTokens =
+    estimateTokenCount(draft) + draftAttachmentCount * IMAGE_TOKEN_ESTIMATE
+
+  if (
+    usageInputTokens !== undefined &&
+    usageInputTokens > 0 &&
+    !questionRetracted
+  ) {
+    // The provider count covers the prompt that produced the last answer. The
+    // next request also carries that answer and the current draft.
+    const lastAssistant = [...turns].reverse().find((turn) => turn.role === 'assistant')
+    const answerTokens = lastAssistant ? estimateTokenCount(lastAssistant.content) : 0
+    return { tokens: usageInputTokens + answerTokens + draftTokens, source: 'usage' }
+  }
+
+  const historyTokens = turns.reduce(
+    (total, turn) =>
+      total +
+      estimateTokenCount(turn.content) +
+      (turn.attachments?.length ?? 0) * IMAGE_TOKEN_ESTIMATE,
+    0
+  )
+  return { tokens: historyTokens + draftTokens, source: 'estimate' }
+}
+
+/**
+ * Compact display used by the hover card, e.g. 40.2万 / 100万.
+ */
+export function formatCompactTokenCount(value: number): string {
+  const tokens = Math.max(0, Math.trunc(Number.isFinite(value) ? value : 0))
+  if (tokens >= 100_000_000) return `${trimTrailingZero(tokens / 100_000_000)}亿`
+  if (tokens >= 10_000) return `${trimTrailingZero(tokens / 10_000)}万`
+  return tokens.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+}
+
+export function formatContextPercent(usedTokens: number, limitTokens: number): string {
+  if (!Number.isFinite(usedTokens) || !Number.isFinite(limitTokens) || limitTokens <= 0) {
+    return '0%'
+  }
+  const percent = Math.min(100, Math.max(0, (usedTokens / limitTokens) * 100))
+  return `${trimTrailingZero(percent)}%`
+}
+
+function trimTrailingZero(value: number): string {
+  return value.toFixed(1).replace(/\.0$/u, '')
+}

@@ -1023,8 +1023,12 @@ describe('ResultApp window interactions', () => {
     const input = screen.getByRole('textbox', { name: '继续提问' })
     expect(input).not.toBeDisabled()
     expect(input).toHaveAttribute('placeholder', '基于选中文本提问… 可粘贴截图')
+    expect(screen.getByTestId('context-ring')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '查看上下文容量' }))
+    expect(screen.getByTestId('context-value')).toHaveTextContent('0/100万（0%）')
 
     fireEvent.change(input, { target: { value: '这段话什么意思？' } })
+    expect(screen.getByTestId('context-value')).toHaveTextContent('8/100万（0%）')
     fireEvent.keyDown(input, { key: 'Enter' })
 
     await waitFor(() => {
