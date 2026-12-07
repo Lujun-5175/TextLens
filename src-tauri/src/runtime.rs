@@ -4531,6 +4531,12 @@ fn record_ask_history(app: &AppHandle, state: &RuntimeState, session_id: &str) {
     } else {
         &snapshot.messages
     };
+    // A deleted record must restart with a user turn. A model switch on the
+    // still-visible old thread can append an assistant without a new question;
+    // that must not create an assistant-only fresh record.
+    if deleted && history_messages.first().map(|message| message.role) != Some(ChatRole::User) {
+        return;
+    }
     let mut turns = Vec::new();
     let mut turn_images: Vec<Vec<crate::actions::ChatImage>> = Vec::new();
     for message in history_messages {
