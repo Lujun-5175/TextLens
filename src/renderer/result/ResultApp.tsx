@@ -617,6 +617,7 @@ function ResultSessionApp({
   const [errorSettingsRevision, setErrorSettingsRevision] = useState<number | null>(null)
   const previousStatusRef = useRef<ResultState['status'] | null>(null)
   const [copyComplete, setCopyComplete] = useState(false)
+  const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null)
   const [followUpQuestion, setFollowUpQuestion] = useState('')
   const [attachments, setAttachments] = useState<AttachmentDraft[]>([])
   // Names are numbered for the life of the window and never reused, so a chip
@@ -648,6 +649,7 @@ function ResultSessionApp({
   const modelMenuRef = useRef<HTMLDivElement>(null)
   const modelToggleRef = useRef<HTMLButtonElement>(null)
   const copyResetTimer = useRef<number | null>(null)
+  const copiedTurnResetTimer = useRef<number | null>(null)
   const selectionFrame = useRef<number | null>(null)
   const retryInFlight = useRef(false)
   const followUpInFlight = useRef(false)
@@ -990,6 +992,34 @@ function ResultSessionApp({
       setCommandMessage(getErrorMessage(error, '复制失败'))
     }
   }, [isAsk, turns])
+
+  const copyTurn = useCallback(async (turn: TranscriptTurn): Promise<void> => {
+    flushPendingActionEvents('copy')
+    const latest = getActionEventSnapshot()
+    const completeTurns = reconcileTranscriptContent(
+      latest.transcript ?? turns, latest.content, latest.status === 'streaming',
+      latest.requestId, latest.contentScalarCount
+    )
+    // Older turns are already settled; the latest one may need the reconciled
+    // transcript so a just-finished answer is copied in full.
+    const content = completeTurns.find((candidate) => candidate.id === turn.id)?.content
+      ?? turn.content
+    if (!content.trim()) return
+    setCommandMessage('')
+    try {
+      await window.textLens.copyText(content)
+      setCopiedTurnId(turn.id)
+      if (copiedTurnResetTimer.current !== null) {
+        window.clearTimeout(copiedTurnResetTimer.current)
+      }
+      copiedTurnResetTimer.current = window.setTimeout(() => {
+        copiedTurnResetTimer.current = null
+        setCopiedTurnId(null)
+      }, 1_500)
+    } catch (error) {
+      setCommandMessage(getErrorMessage(error, '复制失败'))
+    }
+  }, [turns])
 
   const reinsert = useCallback(async (): Promise<void> => {
     flushPendingActionEvents('reinsert')
@@ -2197,33 +2227,28 @@ function ResultSessionApp({
                             )}
                           </article>
                         ) : null}
+                        {!turn.streaming && turn.content.trim().length > 0 && (
+                          <div className="result-turn__actions result-turn__actions--assistant">
+                            <button
+                              className="result-turn__edit"
+                              type="button"
+                              aria-label="复制"
+                              title="复制这条回答"
+                              onClick={() => void copyTurn(turn)}
+                            >
+                              {copiedTurnId === turn.id ? (
+                                <Check size={14} aria-hidden="true" />
+                              ) : (
+                                <Copy size={14} aria-hidden="true" />
+                              )}
+                            </button>
+                          </div>
+                        )}
                       </>
                     )}
                   </div>
                 )
               })}
-              {isAsk && !requestInFlight &&
-                (hasContent || turns.some((turn) => (
-                  turn.role === 'assistant' && turn.content.trim().length > 0
-                ))) && (
-                // Copy sits under the answer as a small icon, like a chat
-                // client; it copies that answer, not the whole conversation.
-                <div className="result-turn__actions result-turn__actions--assistant">
-                  <button
-                    className="result-turn__edit"
-                    type="button"
-                    aria-label="复制"
-                    title="复制这条回答"
-                    onClick={() => void copy()}
-                  >
-                    {copyComplete ? (
-                      <Check size={14} aria-hidden="true" />
-                    ) : (
-                      <Copy size={14} aria-hidden="true" />
-                    )}
-                  </button>
-                </div>
-              )}
               </div>
             </>
           ) : (

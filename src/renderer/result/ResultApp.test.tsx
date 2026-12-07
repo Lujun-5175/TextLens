@@ -1303,7 +1303,11 @@ describe('ResultApp window interactions', () => {
     await screen.findByText('第一轮答案')
     expect(screen.getAllByText('同一个问题')).toHaveLength(2)
     expect(screen.getByText('第二轮答案')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: '复制' }))
+    const copies = screen.getAllByRole('button', { name: '复制' })
+    expect(copies).toHaveLength(2)
+    fireEvent.click(copies[0]!)
+    await waitFor(() => expect(api.copyText).toHaveBeenCalledWith('第一轮答案'))
+    fireEvent.click(copies[1]!)
     await waitFor(() => expect(api.copyText).toHaveBeenCalledWith('第二轮答案'))
   })
 
