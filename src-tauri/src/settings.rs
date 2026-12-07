@@ -1712,6 +1712,35 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_secret_store_still_starts_and_accepts_a_new_key() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        fs::write(
+            directory
+                .path()
+                .join(crate::local_secrets::ENCRYPTED_SECRETS_FILE_NAME),
+            b"broken",
+        )
+        .unwrap();
+
+        let repository = SettingsRepository::new(&path).unwrap();
+        assert_eq!(repository.get_api_key(DEFAULT_PROVIDER_ID).unwrap(), None);
+        assert!(!repository.get_public_settings().unwrap().providers[0].key_configured);
+
+        repository
+            .set_provider_api_key(DEFAULT_PROVIDER_ID, "sk-after-recovery")
+            .unwrap();
+        assert_eq!(
+            repository
+                .get_api_key(DEFAULT_PROVIDER_ID)
+                .unwrap()
+                .as_deref(),
+            Some("sk-after-recovery")
+        );
+        assert!(repository.get_public_settings().unwrap().providers[0].key_configured);
+    }
+
+    #[test]
     fn default_repository_encrypts_api_keys_locally_and_reopens_them() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("settings.json");

@@ -44,14 +44,36 @@ pub(crate) struct LocalEncryptedStore {
     data_path: PathBuf,
     key_path: PathBuf,
     entries: Mutex<HashMap<String, String>>,
+    /// The original secret files were unreadable and were moved aside. Writes
+    /// may replace a still-present corrupt key instead of failing forever.
+    recovering: bool,
 }
 
 impl LocalEncryptedStore {
     pub(crate) fn for_settings_file(settings_path: &Path) -> Result<Self, SettingsError> {
-        Self::new(
-            settings_path.with_file_name(ENCRYPTED_SECRETS_FILE_NAME),
-            settings_path.with_file_name(LOCAL_SECRET_KEY_FILE_NAME),
-        )
+        let data_path = settings_path.with_file_name(ENCRYPTED_SECRETS_FILE_NAME);
+        let key_path = settings_path.with_file_name(LOCAL_SECRET_KEY_FILE_NAME);
+        match Self::new(data_path.clone(), key_path.clone()) {
+            Ok(store) => Ok(store),
+            // A damaged key store must not abort startup before any window
+            // exists. Preserve the unusable files and start empty so the user
+            // can open Settings and enter keys again.
+            Err(SettingsError::SecretStorage) => {
+                eprintln!("[settings] stage=secret-store-recovery");
+                quarantine_secret_file(&data_path);
+                quarantine_secret_file(&key_path);
+                match Self::new(data_path.clone(), key_path.clone()) {
+                    Ok(store) => Ok(store),
+                    Err(_) => Ok(Self {
+                        data_path,
+                        key_path,
+                        entries: Mutex::new(HashMap::new()),
+                        recovering: true,
+                    }),
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn new(data_path: PathBuf, key_path: PathBuf) -> Result<Self, SettingsError> {
@@ -60,11 +82,18 @@ impl LocalEncryptedStore {
             data_path,
             key_path,
             entries: Mutex::new(entries),
+            recovering: false,
         })
     }
 
     fn persist(&self, entries: &HashMap<String, String>) -> Result<(), SettingsError> {
-        let mut key_bytes = load_or_create_key(&self.key_path)?;
+        let mut key_bytes = match load_or_create_key(&self.key_path) {
+            Ok(key) => key,
+            // The key file could not be quarantined (locked/read-only); a new
+            // key is the only way to make the store writable again.
+            Err(_) if self.recovering => replace_key(&self.key_path)?,
+            Err(error) => return Err(error),
+        };
         let encrypted = encrypt_entries(entries, &key_bytes);
         key_bytes.fill(0);
         write_private_atomic(&self.data_path, &encrypted?)
@@ -104,7 +133,15 @@ fn load_entries(
 ) -> Result<HashMap<String, String>, SettingsError> {
     let metadata = match fs::metadata(data_path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            // A missing data file with an unreadable key would otherwise look
+            // fine at startup and fail only when the user tries to save a key.
+            if key_path.exists() {
+                let mut key = read_key(key_path)?;
+                key.fill(0);
+            }
+            return Ok(HashMap::new());
+        }
         Err(_) => return Err(SettingsError::SecretStorage),
     };
     if metadata.len() > MAX_ENCRYPTED_FILE_SIZE {
@@ -227,6 +264,41 @@ fn read_key(path: &Path) -> Result<[u8; KEY_LENGTH], SettingsError> {
     let bytes = fs::read(path).map_err(|_| SettingsError::SecretStorage)?;
     let key: [u8; KEY_LENGTH] = bytes.try_into().map_err(|_| SettingsError::SecretStorage)?;
     harden_existing_file(path)?;
+    Ok(key)
+}
+
+/// Moves an unreadable secret file out of the way without destroying it. The
+/// store can then start empty instead of aborting startup.
+fn quarantine_secret_file(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    for index in 1..100 {
+        let candidate = parent.join(format!("{name}.invalid-{index}"));
+        if candidate.exists() {
+            continue;
+        }
+        if fs::rename(path, &candidate).is_ok() {
+            eprintln!("[settings] stage=secret-store-quarantine file={name}");
+        }
+        return;
+    }
+}
+
+/// Replaces an unreadable key file. Any old ciphertext becomes undecryptable
+/// either way; this is what lets a fresh key be saved without a restart.
+fn replace_key(path: &Path) -> Result<[u8; KEY_LENGTH], SettingsError> {
+    let mut key = [0_u8; KEY_LENGTH];
+    SystemRandom::new()
+        .fill(&mut key)
+        .map_err(|_| SettingsError::SecretStorage)?;
+    write_private_atomic(path, &key)?;
     Ok(key)
 }
 
@@ -387,6 +459,58 @@ mod tests {
             reopened.get("provider-a").unwrap().as_deref(),
             Some("sk-local-secret")
         );
+    }
+
+    #[test]
+    fn corrupt_secret_files_are_quarantined_and_new_keys_work() {
+        let directory = tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        let data_path = directory.path().join(ENCRYPTED_SECRETS_FILE_NAME);
+        let key_path = directory.path().join(LOCAL_SECRET_KEY_FILE_NAME);
+        fs::write(&data_path, b"not-json").unwrap();
+        fs::write(&key_path, b"short").unwrap();
+
+        let store = LocalEncryptedStore::for_settings_file(&settings_path).unwrap();
+        assert_eq!(store.get("provider-a").unwrap(), None);
+        store.set("provider-a", "sk-fresh").unwrap();
+        assert_eq!(
+            store.get("provider-a").unwrap().as_deref(),
+            Some("sk-fresh")
+        );
+        assert!(directory
+            .path()
+            .join(format!("{ENCRYPTED_SECRETS_FILE_NAME}.invalid-1"))
+            .exists());
+        assert!(directory
+            .path()
+            .join(format!("{LOCAL_SECRET_KEY_FILE_NAME}.invalid-1"))
+            .exists());
+
+        let reopened = LocalEncryptedStore::for_settings_file(&settings_path).unwrap();
+        assert_eq!(
+            reopened.get("provider-a").unwrap().as_deref(),
+            Some("sk-fresh")
+        );
+    }
+
+    #[test]
+    fn missing_data_with_a_corrupt_key_is_recovered_at_startup() {
+        let directory = tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        let key_path = directory.path().join(LOCAL_SECRET_KEY_FILE_NAME);
+        fs::write(&key_path, b"short").unwrap();
+
+        let store = LocalEncryptedStore::for_settings_file(&settings_path).unwrap();
+        assert_eq!(store.get("provider-a").unwrap(), None);
+        store.set("provider-a", "sk-fresh").unwrap();
+        assert_eq!(
+            store.get("provider-a").unwrap().as_deref(),
+            Some("sk-fresh")
+        );
+        assert!(directory
+            .path()
+            .join(format!("{LOCAL_SECRET_KEY_FILE_NAME}.invalid-1"))
+            .exists());
     }
 
     #[test]
