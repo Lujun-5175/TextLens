@@ -24,7 +24,12 @@ export interface ContextUsage {
 }
 
 export interface ContextUsageInput {
+  /** Provider-reported prompt tokens for the last request. */
   usageInputTokens?: number
+  /** Provider-reported total tokens (prompt + answer) for that request. */
+  usageTotalTokens?: number
+  /** Estimated system prompt + selection text for the fallback path. */
+  systemTokens?: number
   turns: ReadonlyArray<ContextTurn>
   draft: string
   draftAttachmentCount: number
@@ -49,6 +54,8 @@ export function estimateTokenCount(text: string): number {
 
 export function estimateContextUsage({
   usageInputTokens,
+  usageTotalTokens,
+  systemTokens = 0,
   turns,
   draft,
   draftAttachmentCount,
@@ -57,13 +64,22 @@ export function estimateContextUsage({
   const draftTokens =
     estimateTokenCount(draft) + draftAttachmentCount * IMAGE_TOKEN_ESTIMATE
 
+  // The next request carries the last prompt plus the answer it produced and
+  // the current draft. Total tokens is exactly that size for the completed
+  // turn, so prefer it over the prompt-only count.
+  if (
+    usageTotalTokens !== undefined &&
+    usageTotalTokens > 0 &&
+    !questionRetracted
+  ) {
+    return { tokens: usageTotalTokens + draftTokens, source: 'usage' }
+  }
+
   if (
     usageInputTokens !== undefined &&
     usageInputTokens > 0 &&
     !questionRetracted
   ) {
-    // The provider count covers the prompt that produced the last answer. The
-    // next request also carries that answer and the current draft.
     const lastAssistant = [...turns].reverse().find((turn) => turn.role === 'assistant')
     const answerTokens = lastAssistant ? estimateTokenCount(lastAssistant.content) : 0
     return { tokens: usageInputTokens + answerTokens + draftTokens, source: 'usage' }
@@ -76,7 +92,10 @@ export function estimateContextUsage({
       (turn.attachments?.length ?? 0) * IMAGE_TOKEN_ESTIMATE,
     0
   )
-  return { tokens: historyTokens + draftTokens, source: 'estimate' }
+  return {
+    tokens: systemTokens + historyTokens + draftTokens,
+    source: 'estimate'
+  }
 }
 
 /**

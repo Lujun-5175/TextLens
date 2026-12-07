@@ -31,6 +31,29 @@ describe('estimateContextUsage', () => {
     ).toEqual({ tokens: 2_004, source: 'usage' })
   })
 
+  it('prefers provider total tokens as the completed-turn context size', () => {
+    expect(
+      estimateContextUsage({
+        usageInputTokens: 1_000,
+        usageTotalTokens: 3_000,
+        turns,
+        draft: '继续',
+        draftAttachmentCount: 0
+      })
+    ).toEqual({ tokens: 3_002, source: 'usage' })
+  })
+
+  it('includes the system prompt in the local fallback', () => {
+    expect(
+      estimateContextUsage({
+        systemTokens: 500,
+        turns,
+        draft: '继续',
+        draftAttachmentCount: 0
+      })
+    ).toEqual({ tokens: 506, source: 'estimate' })
+  })
+
   it('falls back to a local estimate when usage is unavailable', () => {
     expect(
       estimateContextUsage({

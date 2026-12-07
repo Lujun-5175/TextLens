@@ -4241,7 +4241,7 @@ pub fn load_ask_conversation(
             snapshot,
             ack,
             route,
-            usage: None,
+            usage: record.usage,
         },
         width,
     ))
@@ -4563,6 +4563,12 @@ fn record_ask_history(app: &AppHandle, state: &RuntimeState, session_id: &str) {
     if turns.is_empty() {
         return;
     }
+    // Preserve the provider count for the completed turn so a restored
+    // conversation can show the real context size instead of re-estimating.
+    let usage = state
+        .actions
+        .request_log_snapshot(session_id)
+        .and_then(|(_snapshot, _route, usage)| usage);
     let record = crate::ask_history::AskConversation {
         id: history_id,
         title: String::new(),
@@ -4573,6 +4579,7 @@ fn record_ask_history(app: &AppHandle, state: &RuntimeState, session_id: &str) {
         action_id: snapshot.action_id,
         ask_system: snapshot.ask_system,
         source_text: snapshot.source_text,
+        usage,
         turns,
     };
     match crate::ask_history::save(

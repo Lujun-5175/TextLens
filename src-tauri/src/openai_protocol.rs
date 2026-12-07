@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Token accounting reported by a provider for one request.
@@ -6,7 +6,7 @@ use serde_json::Value;
 /// All four protocols report the same three quantities under different names;
 /// they are normalized once here so the transport, the result snapshot and the
 /// renderer never have to deal with protocol-specific spellings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TokenUsage {
     /// Prompt / input tokens, when the provider reports them.

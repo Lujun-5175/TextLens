@@ -23,6 +23,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::actions::ChatImage;
+use crate::openai_protocol::TokenUsage;
 
 pub(crate) const ASK_HISTORY_DIR: &str = "ask-conversations";
 /// Evicted conversations are moved here instead of being deleted; the visible
@@ -81,6 +82,10 @@ pub(crate) struct AskConversation {
     pub ask_system: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source_text: String,
+    /// Provider usage of the last completed request, kept so a restored
+    /// conversation can show the real context size instead of re-estimating.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
     pub turns: Vec<StoredAskTurn>,
 }
 
@@ -151,6 +156,11 @@ pub(crate) fn save(
     // Preserve the first-seen creation time; every save refreshes updated_at.
     if let Some(existing) = read_record(&directory) {
         record.created_at = existing.created_at;
+        // A streaming/teardown save may not have usage yet; keep the last
+        // exact provider count instead of erasing it.
+        if record.usage.is_none() {
+            record.usage = existing.usage;
+        }
     }
     if record.created_at.is_empty() {
         record.created_at = crate::request_log::now_iso8601();
@@ -672,6 +682,7 @@ mod tests {
             action_id: "ask-ai".to_owned(),
             ask_system: "selection seed".to_owned(),
             source_text: "selected text".to_owned(),
+            usage: None,
             turns: vec![
                 StoredAskTurn {
                     role: "user".to_owned(),

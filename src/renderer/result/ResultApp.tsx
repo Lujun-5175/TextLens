@@ -70,7 +70,11 @@ import {
   type TranscriptTurn
 } from './conversationTranscript'
 import { ContextRing } from './ContextRing'
-import { estimateContextUsage, MODEL_CONTEXT_WINDOW_TOKENS } from './contextUsage'
+import {
+  estimateContextUsage,
+  estimateTokenCount,
+  MODEL_CONTEXT_WINDOW_TOKENS
+} from './contextUsage'
 import { ResultOutput, stripLeadingBlankLines } from './ResultOutput'
 import {
   MAX_ATTACHMENTS,
@@ -1350,6 +1354,17 @@ function ResultSessionApp({
   // Keep the last computed value while a request streams: the in-flight answer
   // is output, not input, and walking the growing transcript on every delta
   // would be wasted work. The value refreshes when the request settles.
+  const contextSystemTokens = useMemo(() => {
+    if (!isAsk) return 0
+    const actionPrompt =
+      action && 'prompt' in action && typeof action.prompt === 'string'
+        ? action.prompt
+        : ''
+    const sourceText = session?.selection?.text ?? ''
+    const seed = `${actionPrompt.replaceAll('{{text}}', sourceText)}\n${settings?.diagramPrompt ?? ''}`
+    return estimateTokenCount(seed)
+  }, [action, isAsk, session?.selection?.text, settings?.diagramPrompt])
+
   const contextUsageRef = useRef<ReturnType<typeof estimateContextUsage> | null>(null)
   const contextUsage = useMemo(() => {
     if (!isAsk) {
@@ -1357,10 +1372,17 @@ function ResultSessionApp({
       return null
     }
     if (status === 'streaming') return contextUsageRef.current
+    const currentUsage = requestUsage?.requestId === requestId
+      ? requestUsage.usage
+      // A restored conversation carries the last completed request's usage
+      // in its snapshot; it is the best exact anchor until a new turn finishes.
+      : session?.usage
     const next = estimateContextUsage({
-      usageInputTokens: requestUsage?.requestId === requestId
-        ? requestUsage.usage.inputTokens
-        : undefined,
+      usageInputTokens: currentUsage?.inputTokens,
+      // The next prompt contains both the last input and the answer it
+      // produced; total tokens is the exact completed-turn size.
+      usageTotalTokens: currentUsage?.totalTokens,
+      systemTokens: contextSystemTokens,
       turns,
       draft: followUpQuestion,
       draftAttachmentCount: attachments.length,
@@ -1370,11 +1392,13 @@ function ResultSessionApp({
     return next
   }, [
     attachments.length,
+    contextSystemTokens,
     followUpQuestion,
     isAsk,
     questionRetracted,
     requestId,
     requestUsage,
+    session?.usage,
     status,
     turns
   ])

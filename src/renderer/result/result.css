@@ -1601,7 +1601,7 @@ body,
 
 .result-context__popover {
   position: absolute;
-  bottom: calc(100% - 2px);
+  bottom: calc(100% + 10px);
   left: 0;
   width: 260px;
   padding: 12px 14px;
