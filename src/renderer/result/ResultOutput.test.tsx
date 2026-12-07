@@ -9,6 +9,7 @@ import {
   type MarkdownTaskScheduler,
   type ResultOutputMilestone
 } from './ResultOutput'
+import { RICH_MARKDOWN_SCALAR_LIMIT } from './markdownPolicy'
 
 function deferred<T>(): {
   promise: Promise<T>
@@ -218,7 +219,11 @@ describe('ResultOutput', () => {
 
   it.each([
     { name: 'plain text', content: 'ordinary plain text', contentScalarCount: 19 },
-    { name: 'over-limit Markdown', content: '# too large', contentScalarCount: 16_385 }
+    {
+      name: 'over-limit Markdown',
+      content: '# too large',
+      contentScalarCount: RICH_MARKDOWN_SCALAR_LIMIT + 1
+    }
   ])('does not import completed $name', ({ content, contentScalarCount }) => {
     const scheduler = new DeterministicScheduler()
     const importer = vi.fn()

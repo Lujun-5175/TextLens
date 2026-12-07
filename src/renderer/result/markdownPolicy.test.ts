@@ -34,6 +34,21 @@ describe('rich Markdown policy', () => {
     expect(shouldRenderRichMarkdown(atLimit, RICH_MARKDOWN_SCALAR_LIMIT)).toBe(true)
     expect(shouldRenderRichMarkdown(`${atLimit}😀`, RICH_MARKDOWN_SCALAR_LIMIT + 1)).toBe(false)
   })
+
+  it('keeps long technical answers with fenced figures on the rich path', () => {
+    const paragraph = '这是一段较长的技术解释，包含公式、步骤和限制条件。'.repeat(400)
+    const figure =
+      '\n\n```svg\n<svg viewBox="0 0 10 10"><title>图</title>' +
+      '<circle cx="5" cy="5" r="4"/></svg>\n```'
+    const content = `${paragraph}${figure}${paragraph}`
+    const scalarCount = [...content].length
+
+    // A real three-figure answer was 16,930 scalars: over the old 16,384 cap,
+    // which made the whole answer fall back to plain text and show the source.
+    expect(scalarCount).toBeGreaterThan(16_384)
+    expect(scalarCount).toBeLessThanOrEqual(RICH_MARKDOWN_SCALAR_LIMIT)
+    expect(shouldRenderRichMarkdown(content, scalarCount)).toBe(true)
+  })
 })
 
 describe('contentLooksLikeMath', () => {

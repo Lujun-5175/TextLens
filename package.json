@@ -1,7 +1,7 @@
 {
   "name": "textlens",
   "productName": "TextLens",
-  "version": "0.9.57",
+  "version": "0.9.58",
   "private": true,
   "description": "TextLens, a lightweight macOS and Windows selection assistant built with Tauri.",
   "type": "module",

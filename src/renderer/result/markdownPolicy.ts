@@ -1,6 +1,13 @@
 import { hasCollapsedBulletList } from './markdownNormalize'
 
-export const RICH_MARKDOWN_SCALAR_LIMIT = 16_384
+/**
+ * Rich Markdown is only parsed after streaming ends, so this bound is about
+ * one terminal parse, not per-frame work. The old 16,384 cut off a 16,930-
+ * character answer with three SVG figures and showed the raw fences instead;
+ * 65,536 leaves room for long technical answers while still bounding the
+ * worst case.
+ */
+export const RICH_MARKDOWN_SCALAR_LIMIT = 65_536
 
 // Includes Chinese-style list markers (1、 / （1） / •) so translation output
 // that only uses those markers still enters the rich Markdown path.
