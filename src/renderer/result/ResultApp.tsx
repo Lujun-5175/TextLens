@@ -73,7 +73,7 @@ import { ContextRing } from './ContextRing'
 import {
   estimateContextUsage,
   estimateTokenCount,
-  MODEL_CONTEXT_WINDOW_TOKENS
+  resolveContextWindow
 } from './contextUsage'
 import { ResultOutput, stripLeadingBlankLines } from './ResultOutput'
 import {
@@ -752,6 +752,18 @@ function ResultSessionApp({
   const modelSummary = selectedModel
     ? `${selectedModel.providerName} · ${selectedModel.modelName}`
     : '未选择模型'
+  // The ring's denominator belongs to the model the next question will use,
+  // not to a global constant: providers on this machine have different windows.
+  const contextWindowTokens = useMemo(() => {
+    if (!effectiveModelRoute) return resolveContextWindow()
+    const provider = settings?.providers.find(
+      (candidate) => candidate.id === effectiveModelRoute.providerId
+    )
+    const model = provider?.models.find(
+      (candidate) => candidate.id === effectiveModelRoute.modelId
+    )
+    return resolveContextWindow(model?.contextWindow)
+  }, [effectiveModelRoute, settings?.providers])
   const modelSwitchDisabled =
     status === 'streaming' || routeSwitching || retrying || retracting ||
     preparingRequestId !== null || questionRetracted
@@ -2344,7 +2356,7 @@ function ResultSessionApp({
               {isAsk && contextUsage && (
                 <ContextRing
                   usedTokens={contextUsage.tokens}
-                  limitTokens={MODEL_CONTEXT_WINDOW_TOKENS}
+                  limitTokens={contextWindowTokens}
                   source={contextUsage.source}
                 />
               )}

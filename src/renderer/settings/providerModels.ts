@@ -12,7 +12,8 @@ function mergeThinkingSettings(previous: ProviderModel, remote: ProviderModel): 
       thinkingEnabled: previous.thinkingEnabled,
       thinkingLevels: previous.thinkingLevels,
       thinkingCapability: previous.thinkingCapability,
-      thinkingDefault: previous.thinkingDefault
+      thinkingDefault: previous.thinkingDefault,
+      contextWindow: previous.contextWindow
     }
   }
   return {
@@ -21,7 +22,9 @@ function mergeThinkingSettings(previous: ProviderModel, remote: ProviderModel): 
     thinkingDefault:
       previous.thinkingDefault && remote.thinkingLevels.includes(previous.thinkingDefault)
         ? previous.thinkingDefault
-        : remote.thinkingDefault
+        : remote.thinkingDefault,
+    // The remote catalog has no per-model window; keep the user's value.
+    contextWindow: previous.contextWindow
   }
 }
 

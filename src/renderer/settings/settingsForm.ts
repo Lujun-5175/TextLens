@@ -377,7 +377,8 @@ export function buildSettingsUpdate(settings: PublicSettings):
         thinkingLevels: model.thinkingLevels ?? [],
         thinkingCapability: model.thinkingCapability,
         thinkingEnabled: model.thinkingEnabled,
-        thinkingDefault: model.thinkingDefault
+        thinkingDefault: model.thinkingDefault,
+        contextWindow: model.contextWindow
       }))
     })),
     actions
@@ -397,7 +398,8 @@ export function buildSettingsUpdate(settings: PublicSettings):
         thinkingLevels: model.thinkingLevels ?? [],
         thinkingCapability: model.thinkingCapability,
         thinkingEnabled: model.thinkingEnabled,
-        thinkingDefault: model.thinkingDefault
+        thinkingDefault: model.thinkingDefault,
+        contextWindow: model.contextWindow
       }))
     }))
   })

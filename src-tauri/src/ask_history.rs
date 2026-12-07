@@ -14,6 +14,7 @@
 //!   oldest conversations are evicted first, never the one being written.
 
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -31,6 +32,11 @@ pub(crate) const ASK_HISTORY_DIR: &str = "ask-conversations";
 /// the archived copies so a privacy delete stays a delete.
 pub(crate) const ASK_ARCHIVE_DIR: &str = "ask-conversations-archive";
 pub(crate) const ASK_HISTORY_LIMIT: usize = 3;
+/// The archive exists to soften eviction, not to grow forever. Keep the newest
+/// entries within both a count and a byte budget; per-entry delete is exposed
+/// in the history popover.
+const ASK_ARCHIVE_LIMIT: usize = 20;
+const MAX_ARCHIVE_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
 const RECORD_FILE: &str = "conversation.json";
 const IMAGES_DIR: &str = "images";
 const MAX_TITLE_CHARS: usize = 80;
@@ -154,12 +160,13 @@ pub(crate) fn save(
     }
 
     // Preserve the first-seen creation time; every save refreshes updated_at.
-    if let Some(existing) = read_record(&directory) {
-        record.created_at = existing.created_at;
+    let existing = read_record(&directory);
+    if let Some(existing) = &existing {
+        record.created_at = existing.created_at.clone();
         // A streaming/teardown save may not have usage yet; keep the last
         // exact provider count instead of erasing it.
         if record.usage.is_none() {
-            record.usage = existing.usage;
+            record.usage = existing.usage.clone();
         }
     }
     if record.created_at.is_empty() {
@@ -169,10 +176,13 @@ pub(crate) fn save(
     record.title = title_for(&record);
     record.ask_system = truncate_utf8(&record.ask_system, MAX_ASK_SYSTEM_BYTES);
     record.source_text = truncate_utf8(&record.source_text, MAX_SOURCE_TEXT_BYTES);
+    let mut dropped_turns = 0usize;
     if record.turns.len() > MAX_TURNS {
         // Keep the most recent turns; the live continue limit is smaller.
-        let drop = record.turns.len() - MAX_TURNS;
-        record.turns.drain(..drop);
+        // Attachment payloads are indexed by the turn's position in the
+        // request thread, so remember the cut and offset the lookup below.
+        dropped_turns = record.turns.len() - MAX_TURNS;
+        record.turns.drain(..dropped_turns);
     }
     for turn in &mut record.turns {
         turn.content = truncate_utf8(&turn.content, MAX_TURN_TEXT_BYTES);
@@ -181,15 +191,20 @@ pub(crate) fn save(
     fs::create_dir_all(&images_dir).map_err(|error| format!("无法创建对话目录：{error}"))?;
 
     // Images are all-or-nothing per conversation: a half-restored conversation
-    // would silently disagree with what the model saw.
+    // would silently disagree with what the model saw. Decoding names each
+    // payload by its content, so an unchanged image keeps the same file and a
+    // save never overwrites a file the committed record still references.
     let mut decoded = Vec::with_capacity(record.turns.len());
     let mut total_image_bytes = 0u64;
     let mut images_ok = true;
     for (turn_index, turn) in record.turns.iter().enumerate() {
         let mut turn_decoded = Vec::new();
         if turn.role == "user" {
-            let provided = turn_images.get(turn_index).cloned().unwrap_or_default();
-            for (image_index, image) in provided.iter().take(MAX_IMAGES_PER_TURN).enumerate() {
+            let provided = turn_images
+                .get(turn_index + dropped_turns)
+                .cloned()
+                .unwrap_or_default();
+            for image in provided.iter().take(MAX_IMAGES_PER_TURN) {
                 if image.data.len() > MAX_IMAGE_BASE64_BYTES {
                     images_ok = false;
                     break;
@@ -207,7 +222,12 @@ pub(crate) fn save(
                     break;
                 };
                 total_image_bytes += bytes.len() as u64;
-                turn_decoded.push((image_index, extension, bytes));
+                turn_decoded.push((
+                    image.name.clone(),
+                    image.media_type.clone(),
+                    format!("image-{:016x}.{extension}", image_digest(&bytes)),
+                    bytes,
+                ));
             }
         }
         if !images_ok || total_image_bytes > MAX_CONVERSATION_IMAGE_BYTES {
@@ -221,19 +241,15 @@ pub(crate) fn save(
         for turn in &mut record.turns {
             turn.images.clear();
         }
-        let _ = fs::remove_dir_all(&images_dir);
-        fs::create_dir_all(&images_dir)
-            .map_err(|error| format!("无法创建对话图片目录：{error}"))?;
     } else {
         for (turn_index, turn_decoded) in decoded.iter().enumerate() {
             let mut refs = Vec::new();
-            for (image_index, extension, bytes) in turn_decoded {
-                let file = format!("turn-{turn_index}-{image_index}.{extension}");
-                match fs::write(images_dir.join(&file), bytes) {
+            for (name, media_type, file, bytes) in turn_decoded {
+                match write_image(&images_dir, file, bytes) {
                     Ok(()) => refs.push(AskImageRef {
-                        name: turn_images[turn_index][*image_index].name.clone(),
-                        media_type: turn_images[turn_index][*image_index].media_type.clone(),
-                        file,
+                        name: name.clone(),
+                        media_type: media_type.clone(),
+                        file: file.clone(),
                     }),
                     Err(error) => {
                         eprintln!(
@@ -251,13 +267,18 @@ pub(crate) fn save(
             for turn in &mut record.turns {
                 turn.images.clear();
             }
-            let _ = fs::remove_dir_all(&images_dir);
-            fs::create_dir_all(&images_dir)
-                .map_err(|error| format!("无法创建对话图片目录：{error}"))?;
         }
     }
 
-    write_record(&directory, &record)?;
+    if let Err(error) = write_record(&directory, &record) {
+        // The old record is still committed. Remove only files it does not
+        // reference, so a failed save cannot destroy the previous pixels.
+        let committed = existing.as_ref().map(referenced_images).unwrap_or_default();
+        gc_unreferenced_images(&directory, &committed);
+        return Err(error);
+    }
+    // The new record is committed; anything older is now unreachable.
+    gc_unreferenced_images(&directory, &referenced_images(&record));
     trim_store(root, &id);
     Ok(())
 }
@@ -275,20 +296,44 @@ pub(crate) fn list(root: &Path) -> Vec<AskConversationSummary> {
         let Some(record) = read_record(&entry.path()) else {
             continue;
         };
-        summaries.push(AskConversationSummary {
-            id: record.id.clone(),
-            title: record.title.clone(),
-            created_at: record.created_at.clone(),
-            updated_at: record.updated_at.clone(),
-            provider_id: record.provider_id.clone(),
-            model_id: record.model_id.clone(),
-            turn_count: record.turns.len(),
-            has_images: record.turns.iter().any(|turn| !turn.images.is_empty()),
-        });
+        summaries.push(summary_for(&record));
     }
     summaries.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
     summaries.truncate(ASK_HISTORY_LIMIT);
     summaries
+}
+
+/// Lists every archived conversation newest-first. The archive is already
+/// capped by `trim_archive`, so no extra truncation here.
+pub(crate) fn list_archive(root: &Path) -> Vec<AskConversationSummary> {
+    let mut summaries = Vec::new();
+    let Ok(entries) = fs::read_dir(archive_root_for_store(root)) else {
+        return summaries;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Some(record) = read_record(&entry.path()) else {
+            continue;
+        };
+        summaries.push(summary_for(&record));
+    }
+    summaries.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+    summaries
+}
+
+fn summary_for(record: &AskConversation) -> AskConversationSummary {
+    AskConversationSummary {
+        id: record.id.clone(),
+        title: record.title.clone(),
+        created_at: record.created_at.clone(),
+        updated_at: record.updated_at.clone(),
+        provider_id: record.provider_id.clone(),
+        model_id: record.model_id.clone(),
+        turn_count: record.turns.len(),
+        has_images: record.turns.iter().any(|turn| !turn.images.is_empty()),
+    }
 }
 
 pub(crate) fn load_one(root: &Path, id: &str) -> Option<AskConversation> {
@@ -522,6 +567,20 @@ pub(crate) fn delete(root: &Path, id: &str) -> Result<bool, String> {
     Ok(existed)
 }
 
+/// Deletes one archived copy without touching a live record with the same id.
+pub(crate) fn delete_archived(root: &Path, id: &str) -> Result<bool, String> {
+    let _guard = ASK_HISTORY_LOCK.lock();
+    let Some(id) = validated_id(id) else {
+        return Ok(false);
+    };
+    let directory = archive_root_for_store(root).join(id);
+    let existed = directory.exists();
+    if existed {
+        fs::remove_dir_all(&directory).map_err(|error| format!("无法删除归档对话：{error}"))?;
+    }
+    Ok(existed)
+}
+
 pub(crate) fn clear(root: &Path) -> Result<(), String> {
     let _guard = ASK_HISTORY_LOCK.lock();
     if root.exists() {
@@ -550,6 +609,71 @@ fn write_record(directory: &Path, record: &AskConversation) -> Result<(), String
     fs::write(&temporary, bytes).map_err(|error| format!("无法写入对话记录：{error}"))?;
     crate::settings::atomic_file::replace_file(&temporary, &destination)
         .map_err(|error| format!("无法提交对话记录：{error}"))
+}
+
+/// Content-addressed image names let an unchanged screenshot keep its file
+/// across saves; a changed one lands under a new name, so the committed record
+/// never points at bytes that were overwritten in place.
+fn image_digest(bytes: &[u8]) -> u64 {
+    // FNV-1a: deterministic, no dependency, and plenty for collision avoidance
+    // among the few dozen screenshots a conversation can hold.
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Writes one payload without ever replacing existing bytes. A crash or a
+/// failed rename leaves at most a `.tmp` file, which the post-commit GC drops.
+fn write_image(directory: &Path, file: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let destination = directory.join(file);
+    if destination.is_file() {
+        return Ok(());
+    }
+    let temporary = directory.join(format!("{file}.tmp"));
+    fs::write(&temporary, bytes)?;
+    if let Err(error) = fs::rename(&temporary, &destination) {
+        let _ = fs::remove_file(&temporary);
+        if destination.is_file() {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn referenced_images(record: &AskConversation) -> HashSet<String> {
+    record
+        .turns
+        .iter()
+        .flat_map(|turn| turn.images.iter())
+        .filter(|image| safe_file_name(&image.file))
+        .map(|image| image.file.clone())
+        .collect()
+}
+
+/// Drops every file in `images/` the given record does not reference. This is
+/// what removes images from earlier generations and abandoned `.tmp` writes;
+/// it must only run against a record that is actually committed (or the old
+/// record after a failed commit).
+fn gc_unreferenced_images(directory: &Path, referenced: &HashSet<String>) {
+    let Ok(entries) = fs::read_dir(directory.join(IMAGES_DIR)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !referenced.contains(name) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn trim_store(root: &Path, keep_id: &str) {
@@ -584,6 +708,40 @@ fn trim_store(root: &Path, keep_id: &str) {
         if archive_conversation(root, id, path).is_ok() {
             count -= 1;
             total_images = total_images.saturating_sub(*image_bytes);
+        }
+    }
+    trim_archive(root);
+}
+
+/// Keeps the archive bounded. Newest entries survive; once either the count or
+/// the image budget is exceeded, every older directory is removed. That is a
+/// deliberate second cap on data the user asked to keep only recently.
+fn trim_archive(root: &Path) {
+    let archive = archive_root_for_store(root);
+    let Ok(entries) = fs::read_dir(&archive) else {
+        return;
+    };
+    let mut conversations: Vec<(PathBuf, String, u64)> = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        let Some(record) = read_record(&path) else {
+            continue;
+        };
+        let image_bytes = directory_image_bytes(&path);
+        conversations.push((path, record.updated_at, image_bytes));
+    }
+    conversations.sort_by(|left, right| right.1.cmp(&left.1));
+
+    let mut count = 0usize;
+    let mut total_images = 0u64;
+    for (path, _, image_bytes) in conversations {
+        count += 1;
+        total_images = total_images.saturating_add(image_bytes);
+        if count > ASK_ARCHIVE_LIMIT || total_images > MAX_ARCHIVE_IMAGE_BYTES {
+            let _ = fs::remove_dir_all(&path);
         }
     }
 }
@@ -772,6 +930,168 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_record_write_keeps_the_previous_record_and_images() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = store_root(directory.path());
+        let id = "99999999-9999-9999-9999-999999999999";
+        save(
+            &root,
+            conversation(id, "第一问"),
+            &[vec![image("截图 1")], Vec::new()],
+        )
+        .unwrap();
+        let first = load_one(&root, id).unwrap();
+        let old_file = first.turns[0].images[0].file.clone();
+        let images = root.join(id).join(IMAGES_DIR);
+        let old_bytes = fs::read(images.join(&old_file)).unwrap();
+
+        // Block the atomic temp path so the record cannot be committed.
+        fs::create_dir_all(root.join(id).join(format!("{RECORD_FILE}.next"))).unwrap();
+        let mut second = conversation(id, "第二问");
+        second.turns[1].content = "新答案".to_owned();
+        let replacement = ChatImage {
+            name: "截图 2".to_owned(),
+            media_type: "image/jpeg".to_owned(),
+            data: STANDARD.encode(b"another-jpeg"),
+        };
+        assert!(save(&root, second, &[vec![replacement], Vec::new()]).is_err());
+
+        // The old record must still be the committed one, with its pixels.
+        let still = load_one(&root, id).unwrap();
+        assert_eq!(still.turns[0].content, "第一问");
+        assert_eq!(still.turns[0].images[0].file, old_file);
+        assert_eq!(fs::read(images.join(&old_file)).unwrap(), old_bytes);
+        // The abandoned generation was cleaned up instead of lingering.
+        assert_eq!(fs::read_dir(&images).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_changed_image_lands_in_a_new_file_and_prunes_the_old_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = store_root(directory.path());
+        let id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let images = root.join(id).join(IMAGES_DIR);
+        save(
+            &root,
+            conversation(id, "换图"),
+            &[vec![image("截图 1")], Vec::new()],
+        )
+        .unwrap();
+        let old_file = load_one(&root, id).unwrap().turns[0].images[0].file.clone();
+
+        let replacement = ChatImage {
+            name: "截图 2".to_owned(),
+            media_type: "image/png".to_owned(),
+            data: STANDARD.encode(b"png-bytes"),
+        };
+        save(
+            &root,
+            conversation(id, "换图"),
+            &[vec![replacement], Vec::new()],
+        )
+        .unwrap();
+        let new_file = load_one(&root, id).unwrap().turns[0].images[0].file.clone();
+
+        assert_ne!(new_file, old_file);
+        assert!(new_file.ends_with(".png"));
+        assert!(images.join(&new_file).exists());
+        assert!(!images.join(&old_file).exists());
+        assert_eq!(fs::read_dir(&images).unwrap().count(), 1);
+        assert_eq!(
+            fs::read(images.join(&new_file)).unwrap(),
+            b"png-bytes".to_vec()
+        );
+    }
+
+    #[test]
+    fn unchanged_image_bytes_reuse_the_same_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = store_root(directory.path());
+        let id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        save(
+            &root,
+            conversation(id, "同一张图"),
+            &[vec![image("截图 1")], Vec::new()],
+        )
+        .unwrap();
+        let first_file = load_one(&root, id).unwrap().turns[0].images[0].file.clone();
+
+        let mut updated = conversation(id, "同一张图");
+        updated.turns[1].content = "更长的答案".to_owned();
+        save(&root, updated, &[vec![image("截图 1")], Vec::new()]).unwrap();
+        let second_file = load_one(&root, id).unwrap().turns[0].images[0].file.clone();
+
+        assert_eq!(second_file, first_file);
+        assert_eq!(
+            fs::read_dir(root.join(id).join(IMAGES_DIR))
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_text_only_save_removes_stale_images() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = store_root(directory.path());
+        let id = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        save(
+            &root,
+            conversation(id, "先有图"),
+            &[vec![image("截图 1")], Vec::new()],
+        )
+        .unwrap();
+        assert!(load_one(&root, id).unwrap().turns[0].images[0]
+            .file
+            .ends_with(".jpg"));
+
+        save(&root, conversation(id, "后无图"), &[Vec::new(), Vec::new()]).unwrap();
+        assert!(load_one(&root, id).unwrap().turns[0].images.is_empty());
+        assert_eq!(
+            fs::read_dir(root.join(id).join(IMAGES_DIR))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn dropping_old_turns_does_not_shift_their_images() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = store_root(directory.path());
+        let id = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+        let mut record = conversation(id, "第一问");
+        record.turns.clear();
+        let mut turn_images = Vec::new();
+        for index in 0..=MAX_TURNS {
+            let role = if index % 2 == 0 { "user" } else { "assistant" };
+            record.turns.push(StoredAskTurn {
+                role: role.to_owned(),
+                content: format!("turn-{index}"),
+                images: Vec::new(),
+            });
+            if role == "user" {
+                turn_images.push(vec![ChatImage {
+                    name: format!("img-{index}"),
+                    media_type: "image/jpeg".to_owned(),
+                    data: STANDARD.encode(format!("bytes-{index}")),
+                }]);
+            } else {
+                turn_images.push(Vec::new());
+            }
+        }
+        save(&root, record, &turn_images).unwrap();
+
+        let (_, turns) = load_for_restore(&root, id).unwrap();
+        // One leading assistant turn was dropped, so the first user turn in
+        // the stored record is index 2 and must carry img-2, not img-0.
+        assert_eq!(turns.len(), MAX_TURNS);
+        assert_eq!(turns[1].role, "user");
+        assert_eq!(turns[1].images[0].name, "img-2");
+        assert_eq!(turns[1].images[0].data, STANDARD.encode(b"bytes-2"));
+    }
+
+    #[test]
     fn eviction_archives_the_conversation_and_its_images() {
         let directory = tempfile::tempdir().unwrap();
         let root = store_root(directory.path());
@@ -825,6 +1145,54 @@ mod tests {
     }
 
     #[test]
+    fn archive_lists_and_deletes_one_entry_without_touching_live_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = store_root(directory.path());
+        fs::create_dir_all(&root).unwrap();
+        for (index, id) in ["a1", "a2", "a3", "a4"].iter().enumerate() {
+            let mut record = conversation(id, &format!("问题{index}"));
+            record.updated_at = format!("2026-01-0{}T00:00:00Z", index + 1);
+            write_record(&root.join(id), &record).unwrap();
+        }
+        trim_store(&root, "a4");
+        // Keep a live record with the same id as an archived one: deleting the
+        // archive copy must not delete the live one.
+        write_record(&root.join("a1"), &conversation("a1", "重新开始")).unwrap();
+
+        let archived = list_archive(&root);
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].id, "a1");
+
+        assert!(delete_archived(&root, "a1").unwrap());
+        assert!(!delete_archived(&root, "a1").unwrap());
+        assert!(!archive_root(directory.path()).join("a1").exists());
+        assert!(root.join("a1").join(RECORD_FILE).exists());
+    }
+
+    #[test]
+    fn archive_is_capped_to_the_newest_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = store_root(directory.path());
+        let archive = archive_root(directory.path());
+        fs::create_dir_all(&archive).unwrap();
+        for index in 1..=22 {
+            let id = format!("arc-{index:02}");
+            let mut record = conversation(&id, &format!("归档{index}"));
+            record.updated_at = format!("2026-01-{index:02}T00:00:00Z");
+            fs::create_dir_all(archive.join(&id)).unwrap();
+            write_record(&archive.join(&id), &record).unwrap();
+        }
+
+        trim_archive(&root);
+
+        let remaining = list_archive(&root);
+        assert_eq!(remaining.len(), ASK_ARCHIVE_LIMIT);
+        assert!(remaining.iter().all(|entry| entry.id != "arc-01"));
+        assert!(remaining.iter().all(|entry| entry.id != "arc-02"));
+        assert!(remaining.iter().any(|entry| entry.id == "arc-22"));
+    }
+
+    #[test]
     fn exports_one_conversation_with_markdown_and_images() {
         let directory = tempfile::tempdir().unwrap();
         let root = store_root(directory.path());
@@ -839,13 +1207,15 @@ mod tests {
         let output = tempfile::tempdir().unwrap();
         let destination = output.path().join("single");
         let path = export_conversation(&root, id, &destination).unwrap();
+        let stored = load_one(&root, id).unwrap();
+        let file = stored.turns[0].images[0].file.clone();
         let markdown = fs::read_to_string(path.join("conversation.md")).unwrap();
         assert!(markdown.contains("# 导出我"));
         assert!(markdown.contains("## 你"));
         assert!(markdown.contains("## AI"));
         assert!(markdown.contains("answer"));
-        assert!(markdown.contains("![截图 1](images/turn-0-0.jpg)"));
-        assert!(destination.join(IMAGES_DIR).join("turn-0-0.jpg").exists());
+        assert!(markdown.contains(&format!("![截图 1](images/{file})")));
+        assert!(destination.join(IMAGES_DIR).join(&file).exists());
     }
 
     #[test]

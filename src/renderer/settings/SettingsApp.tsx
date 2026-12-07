@@ -340,7 +340,8 @@ function normalizedModels(models: readonly ProviderModel[]): ProviderModel[] {
       thinkingLevels: model.thinkingLevels ?? [],
       thinkingCapability: model.thinkingCapability,
       thinkingEnabled: model.thinkingEnabled,
-      thinkingDefault: model.thinkingDefault
+      thinkingDefault: model.thinkingDefault,
+      contextWindow: model.contextWindow
     }]
   })
 }
@@ -1168,6 +1169,19 @@ export function SettingsApp(): JSX.Element {
     }))
   }
 
+  const changeModelContextWindow = (
+    providerId: string,
+    modelId: string,
+    contextWindow: number | undefined
+  ): void => {
+    changeProvider(providerId, (provider) => ({
+      ...provider,
+      models: provider.models.map((model) =>
+        model.id === modelId ? { ...model, contextWindow } : model
+      )
+    }))
+  }
+
   const changeProviderProtocol = (
     provider: PublicProviderSettings,
     next: ProviderProtocol
@@ -1530,7 +1544,14 @@ export function SettingsApp(): JSX.Element {
         actions: sortAndNumberActions(actions),
         providers: thinkingModel
           ? current.providers.map((provider) => provider.id === value.providerId
-            ? { ...provider, models: provider.models.map((model) => model.id === value.modelId ? thinkingModel : model) }
+            ? { ...provider, models: provider.models.map((model) => model.id === value.modelId
+              ? {
+                  ...thinkingModel,
+                  // The remote catalog has no context window; keep the value
+                  // the user set for this model.
+                  contextWindow: thinkingModel.contextWindow ?? model.contextWindow
+                }
+              : model) }
             : provider)
           : current.providers
       }
@@ -2060,6 +2081,9 @@ export function SettingsApp(): JSX.Element {
                             key={model.id}
                             model={model}
                             dragging={draggingModelId === model.id}
+                            onContextWindowChange={(contextWindow) => (
+                              changeModelContextWindow(provider.id, model.id, contextWindow)
+                            )}
                             onRemove={() => requestRemoveProviderModel(provider, model)}
                           />
                         ))}
@@ -2990,9 +3014,10 @@ function ActionZone({ title, count, actions, enabled, draggingId, fieldError, on
 }
 
 
-function SortableModelRow({ model, dragging, onRemove }: {
+function SortableModelRow({ model, dragging, onContextWindowChange, onRemove }: {
   model: ProviderModel
   dragging: boolean
+  onContextWindowChange: (contextWindow: number | undefined) => void
   onRemove: () => void
 }): JSX.Element {
   const {
@@ -3009,6 +3034,11 @@ function SortableModelRow({ model, dragging, onRemove }: {
     transition
   }
   const showId = model.name !== model.id
+  // The input is expressed in 万 tokens (100 = the one-million default), so
+  // the common values stay short and readable. Empty means "use the default".
+  const windowInWan = model.contextWindow && model.contextWindow > 0
+    ? String(Math.round(model.contextWindow / 10_000))
+    : ''
   return (
     <div
       ref={setNodeRef}
@@ -3032,6 +3062,33 @@ function SortableModelRow({ model, dragging, onRemove }: {
         <span className="model-row__name">{model.name}</span>
         {showId && <span className="model-row__id">{model.id}</span>}
       </div>
+      <label
+        className="model-row__window"
+        title="该模型可用的上下文窗口，留空按 100 万计算"
+      >
+        <span className="model-row__window-label">上下文</span>
+        <input
+          className="control model-row__window-input"
+          type="number"
+          min={1}
+          max={10_000}
+          step={1}
+          inputMode="numeric"
+          value={windowInWan}
+          placeholder="100"
+          aria-label={`${model.name} 上下文窗口（万 token）`}
+          onChange={(event) => {
+            const raw = event.target.value.trim()
+            const wan = Number.parseInt(raw, 10)
+            onContextWindowChange(
+              raw && Number.isFinite(wan) && wan > 0
+                ? Math.min(10_000, wan) * 10_000
+                : undefined
+            )
+          }}
+        />
+        <span className="model-row__window-unit">万</span>
+      </label>
       <button
         type="button"
         className="model-row__remove"

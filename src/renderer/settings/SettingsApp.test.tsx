@@ -1490,6 +1490,37 @@ describe('SettingsApp provider deletion', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('翻译')
   })
 
+  it('edits a model context window in 万 tokens and saves the token count', async () => {
+    const settings = settingsWithBoundModel()
+    const updateSettings = vi.fn(async (update: SettingsUpdate) => ({
+      ...settings,
+      ...update
+    } as PublicSettings))
+    window.textLens = {
+      getSettings: vi.fn(async () => settings),
+      updateSettings,
+      getAccessibilityStatus: vi.fn(async () => ({
+        platform: 'windows',
+        trusted: true,
+        canRequest: false
+      })),
+      requestAccessibility: vi.fn(),
+      onSettingsChanged: vi.fn(() => () => undefined)
+    } as unknown as WindowTextLensApi
+
+    render(<SettingsApp />)
+    await goToSettingsSection('AI 服务商')
+    const input = await screen.findByRole('spinbutton', {
+      name: '模型一 上下文窗口（万 token）'
+    })
+    fireEvent.change(input, { target: { value: '20' } })
+
+    fireEvent.click(screen.getByRole('button', { name: '保存设置' }))
+    await waitFor(() => expect(updateSettings).toHaveBeenCalledTimes(1))
+    expect(updateSettings.mock.calls[0]?.[0].providers?.[0]?.models?.[0]?.contextWindow)
+      .toBe(200_000)
+  })
+
   it('distinguishes an empty server model list from an empty search', async () => {
     window.textLens = {
       getSettings: vi.fn(async () => settingsWithBoundModel()),

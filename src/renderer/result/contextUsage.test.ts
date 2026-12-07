@@ -1,8 +1,10 @@
 import {
+  MODEL_CONTEXT_WINDOW_TOKENS,
   estimateContextUsage,
   estimateTokenCount,
   formatCompactTokenCount,
-  formatContextPercent
+  formatContextPercent,
+  resolveContextWindow
 } from './contextUsage'
 
 describe('estimateTokenCount', () => {
@@ -77,8 +79,18 @@ describe('estimateContextUsage', () => {
   })
 })
 
-describe('compact context formatting', () => {
-  it.each([
+describe('resolveContextWindow', () => {
+  it('uses the configured model window and falls back to one million', () => {
+    expect(resolveContextWindow(200_000)).toBe(200_000)
+    expect(resolveContextWindow(1_048_576)).toBe(1_048_576)
+    expect(resolveContextWindow()).toBe(MODEL_CONTEXT_WINDOW_TOKENS)
+    expect(resolveContextWindow(0)).toBe(MODEL_CONTEXT_WINDOW_TOKENS)
+    expect(resolveContextWindow(-1)).toBe(MODEL_CONTEXT_WINDOW_TOKENS)
+    expect(resolveContextWindow(Number.NaN)).toBe(MODEL_CONTEXT_WINDOW_TOKENS)
+  })
+})
+
+describe('compact context formatting', () => {  it.each([
     [0, '0'],
     [999, '999'],
     [1_234, '1,234'],

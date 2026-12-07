@@ -668,6 +668,10 @@ struct ResultSessionMeta {
     /// baseline; mere acceptance of a request must not protect the old record
     /// from a preparation failure, stop, or close.
     history_baseline: Option<usize>,
+    /// Fingerprint of the conversation as it was loaded or last saved. Closing
+    /// an untouched restored window must not rewrite the record (which would
+    /// bump `updated_at` and re-stage every screenshot for nothing).
+    history_fingerprint: Option<u64>,
 }
 
 impl ResultSessionMeta {
@@ -1993,6 +1997,7 @@ impl RuntimeState {
                 history_deleted: false,
                 history_retracted: false,
                 history_baseline: None,
+                history_fingerprint: None,
             },
         );
         let (reveal_sender, reveal_receiver) = oneshot::channel();
@@ -4046,6 +4051,36 @@ pub fn list_ask_conversations(
 }
 
 #[tauri::command]
+pub fn list_archived_ask_conversations(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<Vec<crate::ask_history::AskConversationSummary>, String> {
+    ensure_result_window(&window)?;
+    let config_dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|error| error.to_string())?;
+    Ok(crate::ask_history::list_archive(
+        &crate::ask_history::store_root(&config_dir),
+    ))
+}
+
+/// The history record this window currently updates, if any. A fresh session
+/// is implicitly bound to its own id, so new conversations are marked too.
+#[tauri::command]
+pub fn current_ask_conversation(
+    window: WebviewWindow,
+    state: State<'_, RuntimeState>,
+) -> Result<Option<String>, String> {
+    ensure_result_window(&window)?;
+    let Some(session_id) = session_from_result_label(window.label()) else {
+        return Ok(None);
+    };
+    let meta = state.result_sessions.lock().get(&session_id).cloned();
+    Ok(meta.map(|meta| meta.history_id.unwrap_or(session_id)))
+}
+
+#[tauri::command]
 pub fn delete_ask_conversation(
     app: AppHandle,
     window: WebviewWindow,
@@ -4062,6 +4097,20 @@ pub fn delete_ask_conversation(
         detach_deleted_history(&state, Some(id.as_str()));
     }
     Ok(deleted)
+}
+
+#[tauri::command]
+pub fn delete_archived_ask_conversation(
+    app: AppHandle,
+    window: WebviewWindow,
+    id: String,
+) -> Result<bool, String> {
+    ensure_result_window(&window)?;
+    let config_dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|error| error.to_string())?;
+    crate::ask_history::delete_archived(&crate::ask_history::store_root(&config_dir), &id)
 }
 
 #[tauri::command]
@@ -4177,7 +4226,34 @@ fn detach_deleted_history(state: &RuntimeState, deleted_id: Option<&str>) {
                     .map(|snapshot| snapshot.messages.len())
                     .unwrap_or(0),
             );
+            meta.history_fingerprint = None;
         }
+    }
+}
+
+/// Returns the other live session that already owns `conversation_id`, if any.
+/// A history record is rewritten in full on every save, so two windows on the
+/// same record would make whichever closes last silently erase the other's new
+/// turns.
+fn history_lease_holder(
+    sessions: &HashMap<String, ResultSessionMeta>,
+    own_session: &str,
+    conversation_id: &str,
+) -> Option<String> {
+    sessions.iter().find_map(|(session_id, meta)| {
+        if session_id == own_session {
+            return None;
+        }
+        let bound = meta.history_id.as_deref().unwrap_or(session_id.as_str());
+        (bound == conversation_id).then(|| session_id.clone())
+    })
+}
+
+/// Returns a claimed-but-unusable history binding to what it was before a
+/// failed in-place load.
+fn restore_history_binding(state: &RuntimeState, session_id: &str, previous: Option<String>) {
+    if let Some(meta) = state.result_sessions.lock().get_mut(session_id) {
+        meta.history_id = previous;
     }
 }
 
@@ -4197,8 +4273,25 @@ pub fn load_ask_conversation(
         .app_config_dir()
         .map_err(|error| error.to_string())?;
     let root = crate::ask_history::store_root(&config_dir);
+    // Claim the record before reading it, while holding the session lock: two
+    // windows opening the same conversation would otherwise both pass the
+    // check, and the later save would overwrite the other's new turns.
+    let previous_history_id = {
+        let mut sessions = state.result_sessions.lock();
+        if !sessions.contains_key(&session_id) {
+            return Err("结果会话已结束".to_owned());
+        }
+        if history_lease_holder(&sessions, &session_id, &conversation_id).is_some() {
+            return Err("这个对话已在另一个窗口打开".to_owned());
+        }
+        let meta = sessions.get_mut(&session_id).expect("checked above");
+        let previous = meta.history_id.take();
+        meta.history_id = Some(conversation_id.clone());
+        previous
+    };
     let Some((record, turns)) = crate::ask_history::load_for_restore(&root, &conversation_id)
     else {
+        restore_history_binding(&state, &session_id, previous_history_id);
         return Err("对话不存在或已损坏".to_owned());
     };
     let restored = RestoredAskConversation {
@@ -4208,10 +4301,19 @@ pub fn load_ask_conversation(
         source_text: record.source_text.clone(),
         turns,
     };
-    let (snapshot, route) = state
+    let (snapshot, route) = match state.actions.load_ask_conversation(&session_id, restored) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            restore_history_binding(&state, &session_id, previous_history_id);
+            return Err(error.to_string());
+        }
+    };
+    // Fingerprint the display thread exactly as `record_ask_history` will see
+    // it, so closing an untouched restored window writes nothing.
+    let fingerprint = state
         .actions
-        .load_ask_conversation(&session_id, restored)
-        .map_err(|error| error.to_string())?;
+        .ask_conversation_snapshot(&session_id)
+        .map(|snapshot| history_fingerprint(&snapshot.messages));
     let meta = {
         let mut sessions = state.result_sessions.lock();
         let meta = sessions
@@ -4221,6 +4323,7 @@ pub fn load_ask_conversation(
         meta.history_request_id = None;
         meta.history_deleted = false;
         meta.history_retracted = false;
+        meta.history_fingerprint = fingerprint;
         meta.action_taken_over = false;
         meta.selection = restored_ask_selection(record.source_text, WindowPoint { x: 0.0, y: 0.0 });
         meta.clone()
@@ -4316,6 +4419,7 @@ pub fn reset_ask_conversation(
         meta.history_request_id = None;
         meta.history_deleted = false;
         meta.history_retracted = false;
+        meta.history_fingerprint = None;
         meta.action_taken_over = false;
         meta.clone()
     };
@@ -4358,6 +4462,7 @@ pub fn retract_ask_question(
         // A deleted session keeps its earlier cutoff: retracting a post-delete
         // turn must not make the pre-delete prefix eligible again.
         meta.history_retracted = true;
+        meta.history_fingerprint = None;
         if !meta.history_deleted {
             meta.history_baseline = Some(
                 state
@@ -4491,6 +4596,28 @@ fn request_log_status(status: ActionSnapshotStatus) -> Option<&'static str> {
     }
 }
 
+/// Digest of everything the history store would keep. The system seed is
+/// excluded: it is rebuilt from current settings on load/continue and never
+/// written as a turn, so a prompt edit alone is not a conversation change.
+fn history_fingerprint(messages: &[ChatMessage]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for message in messages {
+        if message.role == ChatRole::System {
+            continue;
+        }
+        (message.role == ChatRole::User).hash(&mut hasher);
+        message.content.hash(&mut hasher);
+        message.images.len().hash(&mut hasher);
+        for image in &message.images {
+            image.name.hash(&mut hasher);
+            image.media_type.hash(&mut hasher);
+            image.data.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
 /// Choose the messages that may be written to a history record. A deleted
 /// session keeps its tombstone for the whole window life, so every save uses
 /// only the post-delete tail; a retracted session saves the full rewound
@@ -4520,7 +4647,7 @@ fn saveable_history_messages<'a>(
 /// from native messages each time, so restored windows update the original
 /// record instead of appending duplicates. No-op for non-Ask sessions.
 fn record_ask_history(app: &AppHandle, state: &RuntimeState, session_id: &str) {
-    let (history_id, deleted, retracted, baseline) = {
+    let (history_id, deleted, retracted, baseline, fingerprint) = {
         let sessions = state.result_sessions.lock();
         match sessions.get(session_id) {
             Some(meta) => (
@@ -4530,6 +4657,7 @@ fn record_ask_history(app: &AppHandle, state: &RuntimeState, session_id: &str) {
                 meta.history_deleted,
                 meta.history_retracted,
                 meta.history_baseline,
+                meta.history_fingerprint,
             ),
             None => {
                 return;
@@ -4559,6 +4687,13 @@ fn record_ask_history(app: &AppHandle, state: &RuntimeState, session_id: &str) {
     // still-visible old thread can append an assistant without a new question;
     // that must not create an assistant-only fresh record.
     if deleted && history_messages.first().map(|message| message.role) != Some(ChatRole::User) {
+        return;
+    }
+    // An untouched restored conversation (and a repeat close-save after a
+    // terminal already persisted) must not rewrite the record: doing so bumps
+    // `updated_at`, re-stages every screenshot, and can race a reader.
+    let current_fingerprint = history_fingerprint(&snapshot.messages);
+    if fingerprint == Some(current_fingerprint) {
         return;
     }
     let mut turns = Vec::new();
@@ -4594,7 +4729,7 @@ fn record_ask_history(app: &AppHandle, state: &RuntimeState, session_id: &str) {
         .request_log_snapshot(session_id)
         .and_then(|(_snapshot, _route, usage)| usage);
     let record = crate::ask_history::AskConversation {
-        id: history_id,
+        id: history_id.clone(),
         title: String::new(),
         created_at: String::new(),
         updated_at: String::new(),
@@ -4612,6 +4747,14 @@ fn record_ask_history(app: &AppHandle, state: &RuntimeState, session_id: &str) {
         &turn_images,
     ) {
         eprintln!("[ask-history] stage=save error={error}");
+    } else if let Some(meta) = state.result_sessions.lock().get_mut(session_id) {
+        // Remember exactly what was committed, so a later close-save with no
+        // new turns is a no-op. A failed save leaves the old fingerprint, so
+        // the next opportunity retries instead of silently giving up.
+        meta.history_fingerprint = Some(current_fingerprint);
+        // Make the binding explicit; the history menu marks this record as the
+        // current one, and a fresh session saved under its own id is now bound.
+        meta.history_id = Some(history_id);
     }
     // Keep the tombstone/baseline for the life of this session. Clearing it
     // after the first save would let the next close save the still-live old
@@ -6021,6 +6164,7 @@ mod tests {
             history_deleted: false,
             history_retracted: false,
             history_baseline: None,
+            history_fingerprint: None,
         }
     }
 
@@ -7549,5 +7693,74 @@ mod tests {
             saveable_history_messages(&messages, false, Some(3)).len(),
             5
         );
+    }
+
+    #[test]
+    fn history_fingerprint_ignores_the_seed_but_tracks_content_and_images() {
+        let message = |role: ChatRole, content: &str| ChatMessage {
+            role,
+            content: content.to_owned(),
+            images: Vec::new(),
+        };
+        let messages = vec![
+            message(ChatRole::System, "seed"),
+            message(ChatRole::User, "q1"),
+            message(ChatRole::Assistant, "a1"),
+        ];
+        let baseline = history_fingerprint(&messages);
+
+        // A rebuilt seed (diagram prompt edited) does not change the record.
+        let mut reseeded = messages.clone();
+        reseeded[0].content = "new seed from settings".to_owned();
+        assert_eq!(history_fingerprint(&reseeded), baseline);
+        // A close-save on the same thread is a no-op.
+        assert_eq!(history_fingerprint(&messages), baseline);
+        // New text, a different role, or an attachment must force a save.
+        let mut answered = messages.clone();
+        answered[2].content = "a2".to_owned();
+        assert_ne!(history_fingerprint(&answered), baseline);
+        let mut asked = messages.clone();
+        asked.push(message(ChatRole::User, "q2"));
+        assert_ne!(history_fingerprint(&asked), baseline);
+        let mut with_image = messages.clone();
+        with_image[1].images.push(crate::actions::ChatImage {
+            name: "shot.jpg".to_owned(),
+            media_type: "image/jpeg".to_owned(),
+            data: "AAAA".to_owned(),
+        });
+        assert_ne!(history_fingerprint(&with_image), baseline);
+    }
+
+    #[test]
+    fn a_history_record_can_only_be_leased_by_one_live_session() {
+        let mut sessions = std::collections::HashMap::new();
+        let mut owner = result_meta();
+        owner.history_id = Some("record-1".to_owned());
+        sessions.insert("session-a".to_owned(), owner);
+        let mut other = result_meta();
+        other.history_id = Some("record-2".to_owned());
+        sessions.insert("session-b".to_owned(), other);
+        // An untouched fresh session is implicitly bound to its own id.
+        sessions.insert("record-3".to_owned(), result_meta());
+
+        assert_eq!(
+            history_lease_holder(&sessions, "session-a", "record-1"),
+            None
+        );
+        assert_eq!(
+            history_lease_holder(&sessions, "session-b", "record-1"),
+            Some("session-a".to_owned())
+        );
+        // Implicit bindings count: the session id is its record id until a
+        // save/load assigns one.
+        assert_eq!(
+            history_lease_holder(&sessions, "session-a", "record-3"),
+            Some("record-3".to_owned())
+        );
+        assert_eq!(
+            history_lease_holder(&sessions, "session-b", "record-3"),
+            Some("record-3".to_owned())
+        );
+        assert_eq!(history_lease_holder(&sessions, "session-b", "free"), None);
     }
 }

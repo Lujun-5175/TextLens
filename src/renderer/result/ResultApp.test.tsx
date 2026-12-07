@@ -1001,6 +1001,23 @@ describe('ResultApp window interactions', () => {
     expect(scroller.scrollTop).toBe(500)
   })
 
+  it('uses the selected model context window for the ring', async () => {
+    const defaultSettings = settingsWithFontSize()
+    const settings = {
+      ...defaultSettings,
+      providers: defaultSettings.providers.map((provider) => ({
+        ...provider,
+        models: provider.models.map((model) => (
+          model.id === 'model-1' ? { ...model, contextWindow: 200_000 } : model
+        ))
+      }))
+    } as PublicSettings
+    await renderResult(resultSnapshot({ actionId: 'ask-ai' }), settings)
+
+    fireEvent.click(screen.getByRole('button', { name: '查看上下文容量' }))
+    expect(screen.getByTestId('context-value')).toHaveTextContent('/20万')
+  })
+
   it('enables ask input on empty completed session and renders multi-turn transcript', async () => {
     const askSettings = settingsWithFontSize()
     const askSession = resultSnapshot({

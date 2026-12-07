@@ -42,6 +42,9 @@ function model(
       : {}),
     ...(extras?.thinkingDefault !== undefined
       ? { thinkingDefault: extras.thinkingDefault }
+      : {}),
+    ...(extras?.contextWindow !== undefined
+      ? { contextWindow: extras.contextWindow }
       : {})
   }
 }
@@ -119,7 +122,8 @@ describe('mergeProviderModelsOnPick', () => {
         thinkingLevels: ['low', 'high'],
         thinkingCapability: CAP_MANUAL,
         thinkingEnabled: false,
-        thinkingDefault: 'high'
+        thinkingDefault: 'high',
+        contextWindow: 200_000
       })
     ]
     const remote = [
@@ -140,7 +144,9 @@ describe('mergeProviderModelsOnPick', () => {
       thinkingLevels: ['low', 'high'],
       thinkingCapability: CAP_MANUAL,
       thinkingEnabled: false,
-      thinkingDefault: 'high'
+      thinkingDefault: 'high',
+      // The remote catalog cannot know this; refreshing must not reset it.
+      contextWindow: 200_000
     })
   })
 

@@ -6,11 +6,22 @@ export interface ContextTurn {
 }
 
 /**
- * DeepSeek-V4.1-Flash is configured with a 1M-token window on this machine.
- * A per-model contextWindow setting can replace this constant later; until
- * then the ring is explicitly an estimate, not a provider guarantee.
+ * Fallback window when the selected model has no configured `contextWindow`.
+ * The per-model setting (Settings → provider rows) replaces it for the ring.
  */
 export const MODEL_CONTEXT_WINDOW_TOKENS = 1_000_000
+
+/**
+ * Resolves a model's configured context window. Missing, non-finite and
+ * nonsensical values fall back to the one-million default instead of drawing
+ * a broken percentage.
+ */
+export function resolveContextWindow(configured?: number): number {
+  if (configured === undefined || !Number.isFinite(configured) || configured <= 0) {
+    return MODEL_CONTEXT_WINDOW_TOKENS
+  }
+  return Math.round(configured)
+}
 
 /** Provider-specific vision accounting is opaque; this is a rough allowance. */
 export const IMAGE_TOKEN_ESTIMATE = 1_000

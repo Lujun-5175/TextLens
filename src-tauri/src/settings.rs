@@ -1242,6 +1242,7 @@ fn migrate_v1(value: serde_json::Value) -> Result<LoadedSettings, SettingsError>
             Vec::new()
         } else {
             vec![ProviderModel {
+                context_window: None,
                 id: model.clone(),
                 name: model.clone(),
                 thinking_levels: Vec::new(),
@@ -1658,6 +1659,7 @@ mod tests {
         settings.providers[0].name = "Configured Provider".to_owned();
         settings.providers[0].base_url = "https://example.com/v1".to_owned();
         settings.providers[0].models = vec![ProviderModel {
+            context_window: None,
             id: model_id.to_owned(),
             name: model_id.to_owned(),
             thinking_levels: Vec::new(),
@@ -2428,6 +2430,7 @@ mod tests {
         v2.providers[0].name = "Private Gateway".to_owned();
         v2.providers[0].base_url = "http://gateway.example/v1".to_owned();
         v2.providers[0].models = vec![ProviderModel {
+            context_window: None,
             id: "model-selected".to_owned(),
             name: "Selected Model".to_owned(),
             thinking_levels: Vec::new(),
@@ -3340,6 +3343,7 @@ mod tests {
         let repository = SettingsRepository::new(&path).unwrap();
         let mut settings = repository.get_settings();
         settings.providers[0].models = vec![ProviderModel {
+            context_window: None,
             id: "o3-mini".to_owned(),
             name: "o3-mini".to_owned(),
             thinking_levels: vec![ThinkingLevel::Low, ThinkingLevel::Medium],

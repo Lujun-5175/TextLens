@@ -1061,6 +1061,37 @@ textarea.control::-webkit-scrollbar-thumb:hover,
   white-space: nowrap;
 }
 
+.model-row__window {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+}
+
+.model-row__window-input.control {
+  width: 54px;
+  min-height: 0;
+  height: 24px;
+  padding: 0 6px;
+  font-size: var(--text-xs);
+  text-align: right;
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+
+.model-row__window-input::-webkit-outer-spin-button,
+.model-row__window-input::-webkit-inner-spin-button {
+  margin: 0;
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+.model-row__window-unit {
+  white-space: nowrap;
+}
+
 .model-row__remove {
   display: inline-flex;
   flex: 0 0 auto;

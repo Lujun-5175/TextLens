@@ -193,6 +193,32 @@ describe('SafeMarkdown', () => {
     expect(container.querySelector('.markdown-code-block')).toBeNull()
   })
 
+  it('exposes the raw svg source and copies it when the preview strips parts', async () => {
+    const copyText = vi.fn<(text: string) => Promise<void>>(async () => undefined)
+    stubClipboard(copyText)
+    const source =
+      '<svg viewBox="0 0 10 10"><title>引用图</title><use href="#missing"/><image href="x.png"/></svg>'
+    const { container } = render(
+      <SafeMarkdown
+        content={`\`\`\`svg\n${source}\n\`\`\``}
+        onOpenExternal={() => undefined}
+      />
+    )
+
+    // The sanitizer removes both references from the preview...
+    expect(container.querySelector('.markdown-svg use')).toBeNull()
+    expect(container.querySelector('.markdown-svg image')).toBeNull()
+    expect(screen.queryByText(source)).not.toBeInTheDocument()
+
+    // ...but the author (and the user) can still inspect and copy the original.
+    fireEvent.click(screen.getByRole('button', { name: '源码' }))
+    expect(screen.getByText(source)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '复制 SVG' }))
+    await waitFor(() => expect(copyText).toHaveBeenCalledOnce())
+    expect(copyText.mock.calls[0]?.[0]?.trim()).toBe(source)
+    expect(screen.getByRole('button', { name: '已复制' })).toBeInTheDocument()
+  })
+
   it('keeps translucent area fills and mid-tone accent colours', () => {
     const { container } = render(
       <SafeMarkdown

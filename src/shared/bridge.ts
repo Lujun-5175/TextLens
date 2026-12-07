@@ -183,8 +183,14 @@ export interface WindowTextLensApi {
   clearResultHistory?(): Promise<void>
   /** Result window only: newest-first locally stored Ask conversations. */
   listAskConversations?(): Promise<AskConversationSummary[]>
+  /** Result window only: conversations evicted into the archive. */
+  listArchivedAskConversations?(): Promise<AskConversationSummary[]>
+  /** Result window only: id of the record this window currently updates. */
+  currentAskConversation?(): Promise<string | null>
   /** Result window only: delete one stored Ask conversation. */
   deleteAskConversation?(id: string): Promise<boolean>
+  /** Result window only: delete one archived conversation. */
+  deleteArchivedAskConversation?(id: string): Promise<boolean>
   /** Result window only: delete every stored Ask conversation and its images. */
   clearAskConversations?(): Promise<void>
   /** Result window only: export one conversation; returns the written folder. */

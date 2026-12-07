@@ -524,8 +524,19 @@ export function installTauriBridge(): void {
       const payload = await invoke<unknown>(TAURI_COMMANDS.listAskConversations)
       return Array.isArray(payload) ? (payload as AskConversationSummary[]) : []
     },
+    async listArchivedAskConversations(): Promise<AskConversationSummary[]> {
+      const payload = await invoke<unknown>(TAURI_COMMANDS.listArchivedAskConversations)
+      return Array.isArray(payload) ? (payload as AskConversationSummary[]) : []
+    },
+    async currentAskConversation(): Promise<string | null> {
+      const payload = await invoke<unknown>(TAURI_COMMANDS.currentAskConversation)
+      return typeof payload === 'string' ? payload : null
+    },
     async deleteAskConversation(id: string): Promise<boolean> {
       return await invoke<boolean>(TAURI_COMMANDS.deleteAskConversation, { id })
+    },
+    async deleteArchivedAskConversation(id: string): Promise<boolean> {
+      return await invoke<boolean>(TAURI_COMMANDS.deleteArchivedAskConversation, { id })
     },
     async clearAskConversations(): Promise<void> {
       await invoke(TAURI_COMMANDS.clearAskConversations)

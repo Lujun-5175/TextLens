@@ -427,6 +427,7 @@ pub(crate) fn parse_models(
         let thinking_default =
             declared_default.or_else(|| default_thinking_level(&thinking_levels));
         models.push(ProviderModel {
+            context_window: None,
             id: id.to_owned(),
             name: name.to_owned(),
             thinking_levels,
@@ -884,6 +885,7 @@ mod tests {
     #[test]
     fn remote_merge_keeps_manual_thinking_levels() {
         let existing = vec![ProviderModel {
+            context_window: None,
             id: "m".to_owned(),
             name: "old".to_owned(),
             thinking_levels: vec![ThinkingLevel::High],
@@ -896,6 +898,7 @@ mod tests {
             thinking_default: Some(ThinkingLevel::High),
         }];
         let remote = vec![ProviderModel {
+            context_window: None,
             id: "m".to_owned(),
             name: "new".to_owned(),
             thinking_levels: vec![ThinkingLevel::Low, ThinkingLevel::Medium],
@@ -917,6 +920,7 @@ mod tests {
         source: ThinkingCapabilitySource,
     ) -> ProviderModel {
         ProviderModel {
+            context_window: None,
             id: id.to_owned(),
             name: id.to_owned(),
             thinking_levels: levels,

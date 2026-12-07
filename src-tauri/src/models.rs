@@ -660,7 +660,16 @@ pub struct ProviderModel {
     pub thinking_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_default: Option<ThinkingLevel>,
+    /// Advertised context window in tokens. Absent means the app default
+    /// (one million); the result window's ring uses it for its percentage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
 }
+
+/// Bounds for a user-entered context window. The lower bound filters typos;
+/// the upper one keeps the ring's arithmetic comfortably in range.
+pub(crate) const MIN_MODEL_CONTEXT_WINDOW: u64 = 1_000;
+pub(crate) const MAX_MODEL_CONTEXT_WINDOW: u64 = 100_000_000;
 
 fn default_thinking_enabled() -> bool {
     true
@@ -1502,6 +1511,13 @@ impl AppSettings {
                         })
                         .or_else(|| model.thinking_levels.first().copied());
                 }
+                // Treat an out-of-range window as unset (the app default)
+                // rather than rejecting an otherwise valid settings file.
+                if model.context_window.is_some_and(|window| {
+                    !(MIN_MODEL_CONTEXT_WINDOW..=MAX_MODEL_CONTEXT_WINDOW).contains(&window)
+                }) {
+                    model.context_window = None;
+                }
                 if !model_ids.insert(model.id.clone()) {
                     return Err(format!("模型 ID 重复：{}", model.id));
                 }
@@ -2160,6 +2176,7 @@ mod tests {
 
         let mut settings = AppSettings::default();
         settings.providers[0].models = vec![ProviderModel {
+            context_window: None,
             id: "o3-mini".to_owned(),
             name: "o3-mini".to_owned(),
             thinking_levels: vec![
@@ -2178,6 +2195,7 @@ mod tests {
 
         let mut settings = AppSettings::default();
         settings.providers[0].models = vec![ProviderModel {
+            context_window: None,
             id: "o3-mini".to_owned(),
             name: "o3-mini".to_owned(),
             thinking_levels: vec![
@@ -2198,6 +2216,7 @@ mod tests {
         // them from the id, so validation must clamp against the same gears.
         let mut settings = AppSettings::default();
         settings.providers[0].models = vec![ProviderModel {
+            context_window: None,
             id: "gpt6-luna".to_owned(),
             name: "gpt6-luna".to_owned(),
             thinking_levels: Vec::new(),
@@ -2213,6 +2232,7 @@ mod tests {
         // R1 has no effort parameter, so an inferred empty gear set clamps Off.
         let mut settings = AppSettings::default();
         settings.providers[0].models = vec![ProviderModel {
+            context_window: None,
             id: "deepseek-r1".to_owned(),
             name: "deepseek-r1".to_owned(),
             thinking_levels: Vec::new(),
@@ -2252,6 +2272,7 @@ mod tests {
         assert_eq!(legacy.thinking_capability, None);
 
         let model = ProviderModel {
+            context_window: None,
             id: "o3-mini".to_owned(),
             name: "o3-mini".to_owned(),
             thinking_levels: vec![ThinkingLevel::Low, ThinkingLevel::Medium],
@@ -2269,5 +2290,45 @@ mod tests {
             serde_json::from_value::<ProviderModel>(value).unwrap(),
             model
         );
+    }
+
+    #[test]
+    fn model_context_window_is_optional_and_out_of_range_values_are_cleared() {
+        // Records written before the field existed must keep loading.
+        let legacy: ProviderModel = serde_json::from_value(serde_json::json!({
+            "id":"legacy","name":"Legacy","thinkingLevels":[]
+        }))
+        .unwrap();
+        assert_eq!(legacy.context_window, None);
+
+        let configured: ProviderModel = serde_json::from_value(serde_json::json!({
+            "id":"m","name":"M","thinkingLevels":[],"contextWindow":200000
+        }))
+        .unwrap();
+        assert_eq!(configured.context_window, Some(200_000));
+        assert_eq!(
+            serde_json::to_value(&configured).unwrap()["contextWindow"],
+            200_000
+        );
+
+        let normalized_window = |window: Option<u64>| {
+            let mut settings = AppSettings::default();
+            settings.providers[0].models = vec![ProviderModel {
+                context_window: window,
+                id: "m".to_owned(),
+                name: "m".to_owned(),
+                thinking_levels: Vec::new(),
+                thinking_capability: None,
+                thinking_enabled: true,
+                thinking_default: None,
+            }];
+            settings.actions[0].model_id = Some("m".to_owned());
+            settings.normalize_and_validate().unwrap().providers[0].models[0].context_window
+        };
+        assert_eq!(normalized_window(None), None);
+        assert_eq!(normalized_window(Some(200_000)), Some(200_000));
+        // Typo-sized or absurd values fall back to the app default.
+        assert_eq!(normalized_window(Some(999)), None);
+        assert_eq!(normalized_window(Some(100_000_001)), None);
     }
 }

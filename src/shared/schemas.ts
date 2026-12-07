@@ -431,7 +431,8 @@ export const providerModelSchema = z
     thinkingLevels: z.array(thinkingLevelSchema).max(THINKING_LEVELS.length).default([]),
     thinkingCapability: thinkingCapabilitySchema.optional(),
     thinkingEnabled: z.boolean().optional(),
-    thinkingDefault: thinkingLevelSchema.nullable().optional()
+    thinkingDefault: thinkingLevelSchema.nullable().optional(),
+    contextWindow: z.number().int().min(1_000).max(100_000_000).optional()
   })
   .strict()
 export type ProviderModel = z.infer<typeof providerModelSchema>

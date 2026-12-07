@@ -3337,6 +3337,7 @@ mod tests {
         provider.id = provider_id.to_owned();
         provider.name = provider_id.to_owned();
         provider.models = vec![ProviderModel {
+            context_window: None,
             id: model_id.to_owned(),
             name: model_id.to_owned(),
             thinking_levels: vec![
@@ -3504,6 +3505,7 @@ mod tests {
                 protocol: crate::models::ProviderProtocol::OpenAiChat,
                 base_url: "http://localhost:11434/v1".to_owned(),
                 models: vec![ProviderModel {
+                    context_window: None,
                     id: model.to_owned(),
                     name: model.to_owned(),
                     thinking_levels: Vec::new(),
@@ -4630,6 +4632,7 @@ mod tests {
         let provider_id = settings.providers[0].id.clone();
         let model_id = "ask-model".to_owned();
         settings.providers[0].models = vec![ProviderModel {
+            context_window: None,
             id: model_id.clone(),
             name: model_id.clone(),
             thinking_levels: Vec::new(),
@@ -6057,6 +6060,7 @@ mod tests {
             protocol: crate::models::ProviderProtocol::OpenAiChat,
             base_url: "http://localhost:11434/v1".to_owned(),
             models: vec![ProviderModel {
+                context_window: None,
                 id: "model-two".to_owned(),
                 name: "Model Two".to_owned(),
                 thinking_levels: Vec::new(),

@@ -2,6 +2,7 @@ import {
   isValidElement,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -23,6 +24,13 @@ const COPY_FEEDBACK_MS = 1_500
 
 const COPY_LABELS: Record<CopyState, string> = {
   idle: '复制代码',
+  copied: '已复制',
+  failed: '复制失败'
+}
+
+/** The figure's copy control copies the model's raw SVG, not the rendered DOM. */
+const SVG_COPY_LABELS: Record<CopyState, string> = {
+  idle: '复制 SVG',
   copied: '已复制',
   failed: '复制失败'
 }
@@ -82,7 +90,9 @@ function codeLanguageOf(children: ReactNode): string | null {
  */
 export function MarkdownPre({ children, node: _node, ...rest }: PreProps): JSX.Element {
   const [copyState, setCopyState] = useState<CopyState>('idle')
+  const [showSource, setShowSource] = useState(false)
   const resetTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const sourcePanelId = useId()
   const code = codeTextOf(children)
   const language = codeLanguageOf(children)
   const svg = useMemo(
@@ -130,11 +140,40 @@ export function MarkdownPre({ children, node: _node, ...rest }: PreProps): JSX.E
           className="markdown-svg__canvas"
           dangerouslySetInnerHTML={{ __html: svg.html }}
         />
-        {(svg.title || svg.description) && (
-          <figcaption>
-            {svg.title && <strong>{svg.title}</strong>}
-            {svg.description && <span>{svg.description}</span>}
-          </figcaption>
+        <figcaption>
+          {(svg.title || svg.description) && (
+            <span className="markdown-svg__caption">
+              {svg.title && <strong>{svg.title}</strong>}
+              {svg.description && <span>{svg.description}</span>}
+            </span>
+          )}
+          <span className="markdown-svg__actions">
+            <button
+              type="button"
+              className="markdown-svg__action"
+              aria-expanded={showSource}
+              aria-controls={sourcePanelId}
+              onClick={() => setShowSource((current) => !current)}
+            >
+              {showSource ? '隐藏源码' : '源码'}
+            </button>
+            <button
+              type="button"
+              className="markdown-svg__action"
+              data-copy-state={copyState}
+              aria-label={SVG_COPY_LABELS[copyState]}
+              onClick={() => {
+                void copy()
+              }}
+            >
+              {SVG_COPY_LABELS[copyState]}
+            </button>
+          </span>
+        </figcaption>
+        {showSource && (
+          <pre className="markdown-svg__source" id={sourcePanelId}>
+            <code>{code}</code>
+          </pre>
         )}
       </figure>
     )
