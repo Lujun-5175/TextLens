@@ -172,6 +172,63 @@ describe('SafeMarkdown', () => {
     expect(screen.getByText('提高了可靠性。')).toBeInTheDocument()
   })
 
+  it('renders a complete svg fence as a figure with a caption', () => {
+    const { container } = render(
+      <SafeMarkdown
+        content={
+          '```svg\n' +
+          '<svg viewBox="0 0 100 100"><title>圆心</title><desc>一个圆</desc>' +
+          '<circle cx="50" cy="50" r="40" fill="currentColor"/></svg>\n' +
+          '```'
+        }
+        onOpenExternal={() => undefined}
+      />
+    )
+
+    const figure = container.querySelector('.markdown-svg')
+    expect(figure).not.toBeNull()
+    expect(figure?.querySelector('svg circle')).not.toBeNull()
+    expect(figure).toHaveTextContent('圆心')
+    expect(figure).toHaveTextContent('一个圆')
+    expect(container.querySelector('.markdown-code-block')).toBeNull()
+  })
+
+  it('leaves an incomplete svg fence as a code block', () => {
+    const { container } = render(
+      <SafeMarkdown
+        content={'```svg\n<svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/>\n```'}
+        onOpenExternal={() => undefined}
+      />
+    )
+
+    expect(container.querySelector('.markdown-svg')).toBeNull()
+    expect(container.querySelector('.markdown-code-block')).not.toBeNull()
+  })
+
+  it('strips executable and external content from a rendered svg', () => {
+    const { container } = render(
+      <SafeMarkdown
+        content={
+          '```svg\n' +
+          '<svg viewBox="0 0 100 100">' +
+          '<script>window.pwned = true</script>' +
+          '<circle cx="50" cy="50" r="40" onload="window.pwned = true"/>' +
+          '<image href="https://evil.example/x.png" width="10" height="10"/>' +
+          '</svg>\n' +
+          '```'
+        }
+        onOpenExternal={() => undefined}
+      />
+    )
+
+    const figure = container.querySelector('.markdown-svg')
+    expect(figure).not.toBeNull()
+    expect(figure?.querySelector('script')).toBeNull()
+    expect(figure?.querySelector('image')).toBeNull()
+    expect(figure?.querySelector('[onload]')).toBeNull()
+    expect(container.innerHTML).not.toContain('evil.example')
+  })
+
   it('renders Chinese-style list markers as real lists', () => {
     const { container } = render(
       <SafeMarkdown

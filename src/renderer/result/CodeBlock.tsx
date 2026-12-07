@@ -2,13 +2,17 @@ import {
   isValidElement,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ComponentPropsWithoutRef,
   type JSX,
+  type ReactElement,
   type ReactNode
 } from 'react'
 import type { ExtraProps } from 'react-markdown'
+
+import { renderSvgBlock } from './svgBlock'
 
 type PreProps = ComponentPropsWithoutRef<'pre'> & ExtraProps
 
@@ -51,6 +55,26 @@ function codeTextOf(children: ReactNode): string {
   return textContentOf(children)
 }
 
+/** The `<code>` element of a fenced block, if there is one. */
+function codeElementOf(
+  children: ReactNode
+): ReactElement<{ className?: string; children?: ReactNode }> | null {
+  const child = Array.isArray(children)
+    ? children.find((entry) => isValidElement(entry))
+    : children
+  return isValidElement<{ className?: string; children?: ReactNode }>(child) &&
+    child.type === 'code'
+    ? child
+    : null
+}
+
+/** The language token from `language-svg` / `hljs language-svg`. */
+function codeLanguageOf(children: ReactNode): string | null {
+  const className = codeElementOf(children)?.props.className ?? ''
+  const match = /(?:^|\s)language-([\w-]+)/.exec(className)
+  return match?.[1]?.toLowerCase() ?? null
+}
+
 /**
  * Replaces the default `<pre>` so every fenced code block gets a copy control.
  * The copy path is the result window's existing clipboard IPC; a rejected or
@@ -60,6 +84,11 @@ export function MarkdownPre({ children, node: _node, ...rest }: PreProps): JSX.E
   const [copyState, setCopyState] = useState<CopyState>('idle')
   const resetTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const code = codeTextOf(children)
+  const language = codeLanguageOf(children)
+  const svg = useMemo(
+    () => (language === 'svg' ? renderSvgBlock(code) : null),
+    [code, language]
+  )
 
   useEffect(
     () => () => {
@@ -93,6 +122,23 @@ export function MarkdownPre({ children, node: _node, ...rest }: PreProps): JSX.E
       flash('failed')
     }
   }, [code, flash])
+
+  if (svg) {
+    return (
+      <figure className="markdown-svg">
+        <div
+          className="markdown-svg__canvas"
+          dangerouslySetInnerHTML={{ __html: svg.html }}
+        />
+        {(svg.title || svg.description) && (
+          <figcaption>
+            {svg.title && <strong>{svg.title}</strong>}
+            {svg.description && <span>{svg.description}</span>}
+          </figcaption>
+        )}
+      </figure>
+    )
+  }
 
   return (
     <div className="markdown-code-block">

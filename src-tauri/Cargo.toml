@@ -1,6 +1,6 @@
 [package]
 name = "textlens"
-version = "0.9.50"
+version = "0.9.51"
 description = "TextLens, a lightweight macOS and Windows selection assistant built with Tauri"
 authors = ["TextLens contributors"]
 edition = "2021"

@@ -2676,6 +2676,10 @@ fn build_prompt(
             boundary.begin, boundary.end
         ));
     }
+    if action.kind == ActionKind::Explain {
+        system.push_str("\n\n");
+        system.push_str(SVG_DIAGRAM_RULE);
+    }
     Ok(BuiltPrompt {
         system,
         user,
@@ -2736,6 +2740,11 @@ fn build_blank_ask_seed_system(action: &ActionDefinition) -> Result<String, Acti
     expand_ask_seed(action, "", BLANK_ASK_NOTE)
 }
 
+/// Appended at request time to Explain and Ask, not stored in the editable
+/// action prompts: adding a diagram convention must not force a settings
+/// migration for every existing installation.
+const SVG_DIAGRAM_RULE: &str = "图示规则：仅当关系、流程、结构或几何用文字明显更难说清时，才在回答中插入一个 ```svg 代码块。SVG 必须自包含：包含 viewBox，线条和文字使用 currentColor，背景透明；用 <title> 写一句图题；不要使用脚本、事件属性、foreignObject、<style> 或任何外部资源。标签简短，最多一个图，不要为了配图而配图。";
+
 fn expand_ask_seed(
     action: &ActionDefinition,
     text: &str,
@@ -2755,6 +2764,8 @@ fn expand_ask_seed(
         system.push('\n');
         system.push_str(note);
     }
+    system.push('\n');
+    system.push_str(SVG_DIAGRAM_RULE);
     if system.chars().count() > AI_PROMPT_LIMIT {
         return Err(ActionServiceError::Validation(format!(
             "展开后的提示词超过 {AI_PROMPT_LIMIT} 个字符的上限"
@@ -4261,6 +4272,45 @@ mod tests {
         assert_ne!(selected, first);
         assert!(!source.contains(&selected.begin));
         assert!(!source.contains(&selected.end));
+    }
+
+    #[test]
+    fn explain_and_ask_prompts_request_svg_diagrams() {
+        let settings = AppSettings::default();
+        let explain = settings
+            .actions
+            .iter()
+            .find(|action| action.kind == ActionKind::Explain)
+            .unwrap();
+        let built = build_prompt(explain, "source", &settings, None, "request-svg").unwrap();
+        assert!(built.system.contains("```svg"));
+        assert!(built.system.contains("currentColor"));
+
+        let summary = settings
+            .actions
+            .iter()
+            .find(|action| action.kind == ActionKind::Summary)
+            .unwrap();
+        let built = build_prompt(summary, "source", &settings, None, "request-svg").unwrap();
+        assert!(!built.system.contains("```svg"));
+
+        let translate = settings
+            .actions
+            .iter()
+            .find(|action| action.kind == ActionKind::Translate)
+            .unwrap();
+        let built = build_prompt(translate, "source", &settings, None, "request-svg").unwrap();
+        assert!(!built.system.contains("```svg"));
+
+        let ask = settings
+            .actions
+            .iter()
+            .find(|action| action.kind == ActionKind::Ask)
+            .unwrap();
+        let seeded = build_ask_seed_system(ask, "source", &settings).unwrap();
+        assert!(seeded.contains("```svg"));
+        let blank = build_blank_ask_seed_system(ask).unwrap();
+        assert!(blank.contains("```svg"));
     }
 
     #[test]

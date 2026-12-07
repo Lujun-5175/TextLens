@@ -1,7 +1,7 @@
 {
   "name": "textlens",
   "productName": "TextLens",
-  "version": "0.9.50",
+  "version": "0.9.51",
   "private": true,
   "description": "TextLens, a lightweight macOS and Windows selection assistant built with Tauri.",
   "type": "module",
@@ -52,6 +52,7 @@
     "@dnd-kit/sortable": "10.0.0",
     "@dnd-kit/utilities": "3.2.2",
     "@tauri-apps/api": "2.11.1",
+    "dompurify": "^3.5.1",
     "katex": "^0.16.47",
     "lucide-react": "0.468.0",
     "react": "19.2.0",

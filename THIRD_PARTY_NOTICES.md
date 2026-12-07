@@ -28,6 +28,7 @@ TextLens also uses independently developed software, including:
 - React and React DOM — MIT — <https://github.com/facebook/react>
 - dnd kit — MIT — <https://github.com/clauderic/dnd-kit>
 - Lucide — ISC — <https://github.com/lucide-icons/lucide>
+- DOMPurify — MPL-2.0 OR Apache-2.0 — <https://github.com/cure53/DOMPurify>
 - react-markdown — MIT — <https://github.com/remarkjs/react-markdown>
 - remark-gfm — MIT — <https://github.com/remarkjs/remark-gfm>
 - remark-math and rehype-katex — MIT — <https://github.com/remarkjs/remark-math>
