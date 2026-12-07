@@ -56,6 +56,12 @@ export const TAURI_COMMANDS = {
   deleteResultHistoryEntry: 'delete_result_history_entry',
   copyResultHistoryEntry: 'copy_result_history_entry',
   clearResultHistory: 'clear_result_history',
+  listAskConversations: 'list_ask_conversations',
+  deleteAskConversation: 'delete_ask_conversation',
+  clearAskConversations: 'clear_ask_conversations',
+  loadAskConversation: 'load_ask_conversation',
+  resetAskConversation: 'reset_ask_conversation',
+  retractAskQuestion: 'retract_ask_question',
   quitApp: 'quit_app'
 } as const
 

@@ -1,4 +1,5 @@
 import { StreamingText } from './StreamingText'
+import { AskHistoryMenu } from './AskHistoryMenu'
 import {
   useCallback,
   useEffect,
@@ -24,6 +25,7 @@ import {
   ArrowUp,
   LoaderCircle,
   Minus,
+  Pencil,
   Pin,
   RefreshCw,
   Settings2,
@@ -42,6 +44,7 @@ import {
   detectTranslationLanguage,
   isAiActionDefinition,
   type ActionRetryOptions,
+  type ChatImageAttachment,
   type PublicSettings,
   type ResultSessionSnapshot,
   type TokenUsage,
@@ -54,6 +57,7 @@ import { applyTheme } from '../lib/theme'
 import {
   flushPendingActionEvents,
   getActionEventSnapshot,
+  hydrateActionEventStore,
   subscribeToActionEvents
 } from './actionEventStore'
 import { useAutoFollowOutput } from './autoFollowOutput'
@@ -144,6 +148,20 @@ function modelRouteFromSnapshot(snapshot: ResultSessionSnapshot | null): ModelRo
     throw new Error('validated result snapshot has an incomplete model route')
   }
   return { providerId, modelId }
+}
+
+/**
+ * Rebuilds a composer chip for an image that came back from the native side.
+ * Only the compressed payload and its display name survive the round trip, so
+ * the size hint falls back to the byte count (no 0×0 dimensions).
+ */
+function draftFromAttachment(attachment: ChatImageAttachment): AttachmentDraft {
+  return {
+    attachment,
+    width: 0,
+    height: 0,
+    bytes: Math.round((attachment.data.length * 3) / 4)
+  }
 }
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -594,6 +612,11 @@ function ResultSessionApp({
   // because removal matched by name).
   const attachmentReservations = useRef(0)
   const [followUpSubmitting, setFollowUpSubmitting] = useState(false)
+  // A failed question lives only in `last_messages`; once it is withdrawn into
+  // the composer, the native retry has no request left to replay and would
+  // send the previous conversation instead. Hide that path until the edited
+  // question is sent.
+  const [questionRetracted, setQuestionRetracted] = useState(false)
   const [revealCommitted, setRevealCommitted] = useState(false)
   const [bootstrapMessage, setBootstrapMessage] = useState('')
   const [bootstrapRetrying, setBootstrapRetrying] = useState(false)
@@ -650,7 +673,15 @@ function ResultSessionApp({
     followUpSubmitting || preparingRequestId !== null ||
     status === 'streaming' ||
     (!isAsk && status !== 'completed') ||
-    (isAsk && status !== 'completed' && status !== 'idle')
+    // A stopped stream is still a conversation: its partial answer was
+    // committed natively, so the composer accepts the next question.
+    (isAsk && status !== 'completed' && status !== 'idle' && status !== 'cancelled')
+  // While a request is preparing or streaming, the composer's arrow becomes
+  // the stop control in place (white square on red), the way web chat UIs do
+  // it. This also covers the pre-start window where the old footer 停止
+  // button did not exist yet.
+  const requestInFlight =
+    status === 'streaming' || followUpSubmitting || preparingRequestId !== null || retrying
 
   const defaultModelRoute = useMemo<ModelRoute | null>(() => {
     if (!action || !('providerId' in action) || !action.providerId || !action.modelId) return null
@@ -663,6 +694,12 @@ function ResultSessionApp({
   const hasTurns = turns.some((turn) => (
     turn.content.trim().length > 0 || (turn.attachments?.length ?? 0) > 0
   ))
+  // The only editable question is the newest one; editing rewinds everything
+  // after it at the native level.
+  const lastUserIndex = turns.reduce(
+    (last, turn, index) => (turn.role === 'user' ? index : last),
+    -1
+  )
   const modelGroups = useMemo(() => (
     settings?.providers
       .filter((provider) => provider.enabled !== false && provider.models.length > 0)
@@ -852,7 +889,12 @@ function ResultSessionApp({
   }, [sessionId])
 
   const retry = useCallback(async (options?: ActionRetryOptions): Promise<boolean> => {
-    if (retryInFlight.current || followUpInFlight.current || preparingRequestRef.current) return false
+    if (
+      retryInFlight.current ||
+      followUpInFlight.current ||
+      preparingRequestRef.current ||
+      questionRetracted
+    ) return false
     retryInFlight.current = true
     setRetrying(true)
     setCommandMessage('')
@@ -879,7 +921,7 @@ function ResultSessionApp({
       retryInFlight.current = false
       setRetrying(false)
     }
-  }, [reconcilePendingFollowUp, rollbackFailedTranslation, sessionId, trackAcceptedRequest])
+  }, [questionRetracted, reconcilePendingFollowUp, rollbackFailedTranslation, sessionId, trackAcceptedRequest])
 
   const switchModel = useCallback(async (value: string): Promise<void> => {
     const next = modelChoices.find((choice) => choice.value === value)
@@ -990,11 +1032,102 @@ function ResultSessionApp({
     setAttachments((current) => current.filter((draft) => draft.attachment.name !== name))
   }, [])
 
+  // History switches conversations in this window: the native session is
+  // rewritten in place, so there is no new window/reveal/focus to fail.
+  //
+  // Every in-place switch adopts the returned snapshot as a new page: the
+  // event store, turns and composer all reset together. Carrying the previous
+  // conversation's draft into the next one was a real footgun (the text looked
+  // like it belonged to the loaded conversation and could be sent to it).
+  const adoptConversationSnapshot = useCallback((
+    snapshot: ResultSessionSnapshot,
+    nextTurns: TranscriptTurn[]
+  ): void => {
+    hydrateActionEventStore(snapshot)
+    setSession(snapshot)
+    setPinned(snapshot.pinned)
+    setTurns(nextTurns)
+    setRequestUsage(null)
+    setCopyComplete(false)
+    setCommandMessage('')
+    setFollowUpQuestion('')
+    setAttachments([])
+    setQuestionRetracted(false)
+    pendingFollowUp.current = null
+    followUpInFlight.current = false
+    setFollowUpSubmitting(false)
+    askStreamRenderRef.current = {
+      requestId: snapshot.requestId,
+      firstContentSeeded: false
+    }
+  }, [])
+
+  const conversationSwitchBlocked = useCallback((): boolean => {
+    if (
+      followUpInFlight.current ||
+      retryInFlight.current ||
+      preparingRequestRef.current !== null ||
+      status === 'streaming'
+    ) {
+      setCommandMessage('正在生成回答，完成后再切换对话')
+      return true
+    }
+    return false
+  }, [status])
+
+  const loadStoredConversation = useCallback(async (conversationId: string): Promise<void> => {
+    if (!window.textLens.loadAskConversation) {
+      throw new Error('当前版本不支持历史对话')
+    }
+    if (conversationSwitchBlocked()) return
+    const snapshot = await window.textLens.loadAskConversation(sessionId, conversationId)
+    adoptConversationSnapshot(snapshot, snapshot.transcript ?? [])
+  }, [adoptConversationSnapshot, conversationSwitchBlocked, sessionId])
+
+  const startNewConversation = useCallback(async (): Promise<void> => {
+    if (!window.textLens.resetAskConversation) {
+      throw new Error('当前版本不支持新建对话')
+    }
+    if (conversationSwitchBlocked()) return
+    const snapshot = await window.textLens.resetAskConversation(sessionId)
+    adoptConversationSnapshot(snapshot, [])
+  }, [adoptConversationSnapshot, conversationSwitchBlocked, sessionId])
+
+  // Withdrawing the last question works for a finished answer too: the
+  // native side drops the last user/assistant pair (or the unanswered failed
+  // question) and returns it here. The pencil under the message is the entry
+  // point; retry stays available only while that question is still in context.
+  const editLastQuestion = useCallback(async (): Promise<void> => {
+    if (!window.textLens.retractAskQuestion) {
+      setCommandMessage('当前版本不支持编辑问题')
+      return
+    }
+    if (conversationSwitchBlocked()) return
+    const wasError = status === 'error'
+    const failure = errorMessage
+    try {
+      const result = await window.textLens.retractAskQuestion(sessionId)
+      adoptConversationSnapshot(result.snapshot, result.snapshot.transcript ?? [])
+      setFollowUpQuestion(result.question)
+      setAttachments(result.images.map(draftFromAttachment))
+      setQuestionRetracted(true)
+      setCommandMessage(
+        wasError && failure ? `未能生成结果：${failure}` : ''
+      )
+      window.requestAnimationFrame(() => followUpRef.current?.focus())
+    } catch (error) {
+      setCommandMessage(getErrorMessage(error, '无法撤回问题'))
+    }
+  }, [adoptConversationSnapshot, conversationSwitchBlocked, errorMessage, sessionId, status])
+
   const submitFollowUp = useCallback(async (): Promise<void> => {
     const question = followUpQuestion.trim()
+    // A stopped Ask stream is still continuable: the partial answer was
+    // committed natively. Keep this gate in sync with `followUpDisabled`,
+    // otherwise the input looks enabled but Enter silently does nothing.
     const canSubmit =
       isAsk
-        ? status === 'completed' || status === 'idle'
+        ? status === 'completed' || status === 'idle' || status === 'cancelled'
         : status === 'completed'
     // An image-only question is a complete request.
     if ((!question && attachments.length === 0) || followUpInFlight.current || retryInFlight.current || preparingRequestRef.current || !canSubmit) return
@@ -1043,6 +1176,7 @@ function ResultSessionApp({
       trackAcceptedRequest(result.requestId)
       setFollowUpQuestion('')
       setAttachments([])
+      setQuestionRetracted(false)
       reconcilePendingFollowUp(pending)
     } catch (error) {
       setCommandMessage(getErrorMessage(error, '无法继续提问'))
@@ -1415,7 +1549,8 @@ function ResultSessionApp({
         })
         return
       }
-      if (key === 'r' && current.status !== 'streaming') {
+      // Ask windows have no retry at all: the pencil re-sends after editing.
+      if (key === 'r' && !current.isAsk && current.status !== 'streaming') {
         event.preventDefault()
         void current.retry()
         return
@@ -1760,6 +1895,12 @@ function ResultSessionApp({
                   : ''}
               </span>
             )}
+            {isAsk && (
+              <AskHistoryMenu
+                onOpenConversation={loadStoredConversation}
+                onNewConversation={startNewConversation}
+              />
+            )}
           </div>
         </div>
         <div className="result-window-actions" data-no-drag>
@@ -1863,6 +2004,16 @@ function ResultSessionApp({
               {turns.map((turn, index) => {
                 const isLatestAssistant =
                   turn.role === 'assistant' && index === turns.length - 1
+                // Only the newest question can be edited: the native side
+                // rewinds the conversation to just before it.
+                const canEditQuestion =
+                  isAsk &&
+                  turn.role === 'user' &&
+                  index === lastUserIndex &&
+                  !retrying &&
+                  !followUpSubmitting &&
+                  preparingRequestId === null &&
+                  (status === 'completed' || status === 'cancelled' || status === 'error')
                 return (
                   <div
                     key={turn.id}
@@ -1870,14 +2021,31 @@ function ResultSessionApp({
                     data-role={turn.role}
                   >
                     {turn.role === 'user' ? (
-                      <div className="result-turn__content">
-                        {turn.content}
-                        {turn.attachments && turn.attachments.length > 0 && (
-                          <div className="result-turn__attachments">
-                            {turn.attachments.join('、')}
+                      <>
+                        <div className="result-turn__bubble">
+                          <div className="result-turn__content">
+                            {turn.content}
+                            {turn.attachments && turn.attachments.length > 0 && (
+                              <div className="result-turn__attachments">
+                                {turn.attachments.join('、')}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                        {canEditQuestion && (
+                          <div className="result-turn__actions">
+                            <button
+                              className="result-turn__edit"
+                              type="button"
+                              aria-label="编辑这条问题"
+                              title="编辑这条问题"
+                              onClick={() => void editLastQuestion()}
+                            >
+                              <Pencil size={13} aria-hidden="true" />
+                            </button>
                           </div>
                         )}
-                      </div>
+                      </>
                     ) : (
                       <>
                         {/* CoT attaches to the latest assistant bubble (Cherry-style). */}
@@ -1912,6 +2080,25 @@ function ResultSessionApp({
                   </div>
                 )
               })}
+              {isAsk && !requestInFlight && (hasContent || hasTurns) && (
+                // Copy lives under the answer as a small icon, like a chat
+                // client; the footer no longer keeps a copy button in Ask.
+                <div className="result-turn__actions result-turn__actions--assistant">
+                  <button
+                    className="result-turn__edit"
+                    type="button"
+                    aria-label="复制"
+                    title="复制整个对话"
+                    onClick={() => void copy()}
+                  >
+                    {copyComplete ? (
+                      <Check size={14} aria-hidden="true" />
+                    ) : (
+                      <Copy size={14} aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
+              )}
               </div>
             </>
           ) : (
@@ -1949,7 +2136,7 @@ function ResultSessionApp({
           {generationNotice && (
             <div className="result-inline-notice" role="status">{generationNotice}</div>
           )}
-          {status === 'cancelled' && <div className="result-inline-notice" role="status">本次生成已取消。已生成的内容仍可复制。</div>}
+          {status === 'cancelled' && <div className="result-inline-notice" role="status">本次生成已停止。已生成的内容仍可复制，也可以继续提问。</div>}
           </>
         )}
       </ResultContentFrame>
@@ -2042,27 +2229,43 @@ function ResultSessionApp({
                   }
                 }}
               />
-              <button
-                className="result-composer__send"
-                type="button"
-                aria-label="发送问题"
-                title={
-                  followUpQuestion.trim() || attachments.length > 0
-                    ? '发送（Enter）'
-                    : '先输入问题或粘贴截图'
-                }
-                disabled={(!followUpQuestion.trim() && attachments.length === 0) || followUpDisabled}
-                onClick={() => void submitFollowUp()}
-              >
-                <ArrowUp size={15} />
-              </button>
+              {requestInFlight ? (
+                <button
+                  className="result-composer__send result-composer__send--stop"
+                  type="button"
+                  aria-label="停止生成"
+                  title="停止生成"
+                  onClick={() => void cancel()}
+                >
+                  <Square size={12} fill="currentColor" aria-hidden="true" />
+                </button>
+              ) : (
+                <button
+                  className="result-composer__send"
+                  type="button"
+                  aria-label="发送问题"
+                  title={
+                    followUpQuestion.trim() || attachments.length > 0
+                      ? '发送（Enter）'
+                      : '先输入问题或粘贴截图'
+                  }
+                  disabled={(!followUpQuestion.trim() && attachments.length === 0) || followUpDisabled}
+                  onClick={() => void submitFollowUp()}
+                >
+                  <ArrowUp size={15} />
+                </button>
+              )}
               </div>
             </div>
           )}
           {/* No 关闭 here for any window: the header ✕ is the single close
               affordance. 插入原文 only exists when there is a source app. */}
           <div className="result-actions">
-            {status === 'streaming' ? (
+            {/* Ask windows stop and retry from the composer itself: the arrow
+                becomes a stop square while a request runs, and a failed or
+                stopped question is edited with the pencil. The footer keeps
+                only copy actions there. Other actions still need these. */}
+            {!isAsk && (status === 'streaming' ? (
               <button
                 className="result-footer-button result-footer-button--stop"
                 type="button"
@@ -2083,13 +2286,15 @@ function ResultSessionApp({
                 <RefreshCw size={14} />
                 重试
               </button>
+            ))}
+            {!isAsk && (
+              <ResultCopyButton
+                isAsk={isAsk}
+                hasTurns={hasTurns}
+                copyComplete={copyComplete}
+                onCopy={() => void copy()}
+              />
             )}
-            <ResultCopyButton
-              isAsk={isAsk}
-              hasTurns={hasTurns}
-              copyComplete={copyComplete}
-              onCopy={() => void copy()}
-            />
             {hasSourceText && (
               <button
                 className="result-footer-button"

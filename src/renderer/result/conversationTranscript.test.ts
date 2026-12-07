@@ -4,6 +4,7 @@ import {
   beginAssistantTurn,
   isAskAction,
   patchStreamingAssistant,
+  reconcileTranscriptContent,
   transcriptToPlainText,
   type TranscriptTurn
 } from './conversationTranscript'
@@ -55,6 +56,14 @@ describe('conversationTranscript', () => {
   it('does not patch when there is no assistant turn', () => {
     const turns = appendUserTurn([], '问题')
     expect(patchStreamingAssistant(turns, '回复', true)).toBe(turns)
+  })
+
+  it('does not erase a restored answer when the snapshot content is empty', () => {
+    const turns: TranscriptTurn[] = [
+      { id: 'u1', role: 'user', content: '第一问', streaming: false },
+      { id: 'a1', role: 'assistant', content: '第一答', streaming: false, scalarCount: 3 }
+    ]
+    expect(reconcileTranscriptContent(turns, '', false, 'restored', 0)).toBe(turns)
   })
 
   it('serializes turns with role labels and skips empty ones', () => {

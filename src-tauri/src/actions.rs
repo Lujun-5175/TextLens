@@ -263,6 +263,27 @@ fn session_route_identity(context: &ActionSessionContext) -> SessionRouteIdentit
     }
 }
 
+/// Text-and-images state of an Ask session, for the local conversation store.
+pub(crate) struct AskConversationSnapshot {
+    pub action_id: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub ask_system: String,
+    pub source_text: String,
+    pub messages: Vec<ChatMessage>,
+}
+
+/// A stored conversation loaded back into a new native Ask session.
+#[derive(Debug, Clone)]
+pub(crate) struct RestoredAskConversation {
+    pub provider_id: String,
+    pub model_id: String,
+    pub ask_system: String,
+    /// The original selection text, if the conversation was opened from one.
+    pub source_text: String,
+    pub turns: Vec<crate::ask_history::RestoredAskTurn>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct PreparedSessionData {
     frozen_request: FrozenActionRequest,
@@ -671,12 +692,16 @@ impl ActionServiceState {
         ticket: &RequestTicket,
         terminal: TerminalKind,
     ) -> Result<TerminalTransition, SessionError> {
+        // A stopped stream still showed the user its partial answer. Commit
+        // that text exactly like a completed one so the next question builds
+        // on what is on screen instead of silently dropping it.
         let completed = matches!(&terminal, TerminalKind::Completed);
+        let keeps_content = matches!(&terminal, TerminalKind::Completed | TerminalKind::Cancelled);
         let transition = self.sessions.commit_terminal(ticket, terminal)?;
-        if transition.result == TransitionResult::Applied && completed {
+        if transition.result == TransitionResult::Applied && keeps_content {
             let content = self
                 .sessions
-                .completed_content_for(ticket)
+                .terminal_content_for(ticket)
                 .map(str::to_owned);
             let context = self.contexts.get_mut(&ticket.session_id).filter(|context| {
                 context.session_generation == ticket.session_generation
@@ -684,16 +709,20 @@ impl ActionServiceState {
             });
             // Both lookups are guaranteed by the Applied transition, but a
             // logic bug must not panic inside a network task.
-            debug_assert!(content.is_some(), "Applied Completed keeps its snapshot");
+            debug_assert!(content.is_some(), "Applied terminal keeps its snapshot");
             debug_assert!(context.is_some(), "Running tickets keep their context");
             if let (Some(content), Some(context)) = (content, context) {
                 // An empty Ask model switch commits a route, not a chat turn.
                 if context.last_messages.is_empty() {
                     return Ok(transition);
                 }
-                let mut committed = context.last_messages.clone();
-                committed.push(ChatMessage::assistant(content));
-                context.committed_messages = committed;
+                // Stopping before the first token produces no assistant turn;
+                // the question goes back to the composer instead.
+                if !content.is_empty() || completed {
+                    let mut committed = context.last_messages.clone();
+                    committed.push(ChatMessage::assistant(content));
+                    context.committed_messages = committed;
+                }
             }
         }
         Ok(transition)
@@ -1006,6 +1035,277 @@ impl ActionService {
             })
             .map(session_route_identity);
         Some((snapshot, route, usage))
+    }
+
+    /// Text-and-images state for the local Ask conversation store.
+    pub(crate) fn ask_conversation_snapshot(
+        &self,
+        session_id: &str,
+    ) -> Option<AskConversationSnapshot> {
+        let state = self.inner.state.lock();
+        let context = state.contexts.get(session_id)?;
+        let ask_system = context.ask_system.clone()?;
+        // `committed_messages` is the completed conversation: the last request
+        // plus its assistant answer. `last_messages` only holds the messages a
+        // request was sent with, so it would save questions without answers.
+        if context.committed_messages.is_empty() {
+            return None;
+        }
+        Some(AskConversationSnapshot {
+            action_id: context.frozen_request.action_id.clone(),
+            provider_id: context.route.provider.id.clone(),
+            model_id: context.route.model.clone(),
+            ask_system,
+            source_text: context.frozen_request.source_text.clone(),
+            messages: context.committed_messages.clone(),
+        })
+    }
+
+    /// Replaces the live Ask conversation in place: the current window and
+    /// session stay, only the context and transcript change. Returns the
+    /// snapshot the renderer hydrates.
+    pub(crate) fn load_ask_conversation(
+        &self,
+        session_id: &str,
+        restored: RestoredAskConversation,
+    ) -> Result<(ActionSnapshot, Option<SessionRouteIdentity>), ActionServiceError> {
+        let settings = self.inner.settings.get_settings();
+        let action_id = {
+            let state = self.inner.state.lock();
+            state
+                .contexts
+                .get(session_id)
+                .map(|context| context.frozen_request.action_id.clone())
+                .ok_or(SessionError::Ended)?
+        };
+        let action = prepared_action(&settings, &action_id)?;
+        if action.kind != ActionKind::Ask {
+            return Err(ActionServiceError::Validation(
+                "该动作不是问AI会话".to_owned(),
+            ));
+        }
+        let route = resolve_route(&settings, action, &restored.provider_id, &restored.model_id)
+            .or_else(|_| {
+                let provider_id = action
+                    .provider_id()
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        ActionServiceError::Validation("请先为动作选择 AI 服务商".to_owned())
+                    })?;
+                let model_id = action
+                    .model_id()
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        ActionServiceError::Validation("请先为动作选择模型".to_owned())
+                    })?;
+                resolve_route(&settings, action, provider_id, model_id)
+            })?;
+        let ask_system = if restored.ask_system.trim().is_empty() {
+            build_blank_ask_seed_system(action)?
+        } else {
+            restored.ask_system
+        };
+        let mut messages = Vec::with_capacity(restored.turns.len() + 1);
+        messages.push(ChatMessage::system(ask_system.clone()));
+        for turn in restored.turns {
+            match turn.role.as_str() {
+                "user" => messages.push(ChatMessage::user_with_images(turn.content, turn.images)),
+                "assistant" => messages.push(ChatMessage::assistant(turn.content)),
+                _ => {}
+            }
+        }
+        if messages.len() <= 1 {
+            return Err(ActionServiceError::Validation(
+                "该对话没有可恢复的内容".to_owned(),
+            ));
+        }
+        let mut state = self.inner.state.lock();
+        // Validate the slot and reset the snapshot before touching the
+        // context, so a busy session cannot leave a half-switched state.
+        let mut snapshot = state
+            .sessions
+            .seed_restored_conversation(session_id, Vec::new())?;
+        let (transcript, route_identity) = {
+            let context = state
+                .contexts
+                .get_mut(session_id)
+                .ok_or(SessionError::Ended)?;
+            context.frozen_request.source_text = restored.source_text;
+            context.frozen_request.allow_empty_source = true;
+            context.ask_system = Some(ask_system);
+            context.route = route;
+            context.last_messages = messages.clone();
+            context.committed_messages = messages;
+            (
+                build_session_transcript(context, &snapshot),
+                session_route_identity(context),
+            )
+        };
+        if !state
+            .sessions
+            .seed_transcript(session_id, transcript.clone())
+        {
+            return Err(SessionError::Ended.into());
+        }
+        snapshot.transcript = transcript;
+        Ok((snapshot, Some(route_identity)))
+    }
+
+    /// Withdraws the last question so it can be edited and sent again.
+    ///
+    /// A failed or token-less stopped request never reached
+    /// `committed_messages`; its question is the trailing user message of
+    /// `last_messages`. A completed exchange (including a stopped one that
+    /// streamed something) lives in `committed_messages` as
+    /// `[.., user, assistant]`, so the last pair is removed. Either way the
+    /// session returns to the conversation before that question and the caller
+    /// gets the question, with its images, back for the composer.
+    pub(crate) fn retract_ask_question(
+        &self,
+        session_id: &str,
+    ) -> Result<(ActionSnapshot, Option<SessionRouteIdentity>, ChatMessage), ActionServiceError>
+    {
+        let mut state = self.inner.state.lock();
+        let (status, content_empty) = {
+            let snapshot = state
+                .sessions
+                .authoritative_snapshot(session_id)
+                .ok_or(SessionError::Ended)?;
+            (snapshot.status, snapshot.content.is_empty())
+        };
+        if !matches!(
+            status,
+            ActionSnapshotStatus::Completed
+                | ActionSnapshotStatus::Cancelled
+                | ActionSnapshotStatus::Error
+        ) {
+            return Err(ActionServiceError::Validation(
+                "当前回答还没有结束，暂时不能编辑".to_owned(),
+            ));
+        }
+        let missing_question = || ActionServiceError::Validation("没有可撤回的问题".to_owned());
+        let (question, base_messages) = {
+            let context = state.contexts.get(session_id).ok_or(SessionError::Ended)?;
+            if context.ask_system.is_none() {
+                return Err(ActionServiceError::Validation(
+                    "该会话不是问AI会话".to_owned(),
+                ));
+            }
+            match status {
+                // Failed, or stopped before the first token: the question was
+                // only ever sent, never committed.
+                ActionSnapshotStatus::Error => {
+                    let question = context
+                        .last_messages
+                        .last()
+                        .filter(|message| message.role == ChatRole::User)
+                        .cloned()
+                        .ok_or_else(missing_question)?;
+                    (question, context.committed_messages.clone())
+                }
+                ActionSnapshotStatus::Cancelled if content_empty => {
+                    let question = context
+                        .last_messages
+                        .last()
+                        .filter(|message| message.role == ChatRole::User)
+                        .cloned()
+                        .ok_or_else(missing_question)?;
+                    (question, context.committed_messages.clone())
+                }
+                // Completed, or stopped after streaming something: the last
+                // exchange was committed as a user/assistant pair.
+                _ => {
+                    let mut base = context.committed_messages.clone();
+                    let assistant = base.pop().ok_or_else(missing_question)?;
+                    let question = base.pop().ok_or_else(missing_question)?;
+                    if assistant.role != ChatRole::Assistant || question.role != ChatRole::User {
+                        return Err(missing_question());
+                    }
+                    (question, base)
+                }
+            }
+        };
+        let mut snapshot = state
+            .sessions
+            .seed_restored_conversation(session_id, Vec::new())?;
+        let (transcript, route_identity) = {
+            let context = state
+                .contexts
+                .get_mut(session_id)
+                .ok_or(SessionError::Ended)?;
+            context.last_messages = base_messages.clone();
+            context.committed_messages = base_messages;
+            (
+                build_session_transcript(context, &snapshot),
+                session_route_identity(context),
+            )
+        };
+        if !state
+            .sessions
+            .seed_transcript(session_id, transcript.clone())
+        {
+            return Err(SessionError::Ended.into());
+        }
+        snapshot.transcript = transcript;
+        Ok((snapshot, Some(route_identity), question))
+    }
+
+    /// Clears the current Ask session back to a fresh conversation anchored
+    /// at the window's original selection. The window and session id stay;
+    /// only the conversation state is replaced, so "new conversation" costs
+    /// nothing and never tears down the WebView.
+    pub(crate) fn reset_ask_conversation(
+        &self,
+        session_id: &str,
+        source_text: &str,
+    ) -> Result<(ActionSnapshot, Option<SessionRouteIdentity>), ActionServiceError> {
+        let settings = self.inner.settings.get_settings();
+        let action_id = {
+            let state = self.inner.state.lock();
+            state
+                .contexts
+                .get(session_id)
+                .map(|context| context.frozen_request.action_id.clone())
+                .ok_or(SessionError::Ended)?
+        };
+        let action = prepared_action(&settings, &action_id)?;
+        if action.kind != ActionKind::Ask {
+            return Err(ActionServiceError::Validation(
+                "该动作不是问AI会话".to_owned(),
+            ));
+        }
+        let provider_id = action
+            .provider_id()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ActionServiceError::Validation("请先为动作选择 AI 服务商".to_owned()))?;
+        let model_id = action
+            .model_id()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ActionServiceError::Validation("请先为动作选择模型".to_owned()))?;
+        let route = resolve_route(&settings, action, provider_id, model_id)?;
+        let ask_system = if source_text.trim().is_empty() {
+            build_blank_ask_seed_system(action)?
+        } else {
+            build_ask_seed_system(action, source_text, &settings)?
+        };
+        let mut state = self.inner.state.lock();
+        let snapshot = state
+            .sessions
+            .seed_restored_conversation(session_id, Vec::new())?;
+        let route_identity = {
+            let context = state
+                .contexts
+                .get_mut(session_id)
+                .ok_or(SessionError::Ended)?;
+            context.frozen_request.source_text = source_text.to_owned();
+            context.frozen_request.allow_empty_source = true;
+            context.ask_system = Some(ask_system);
+            context.route = route;
+            context.last_messages = Vec::new();
+            context.committed_messages = Vec::new();
+            session_route_identity(context)
+        };
+        Ok((snapshot, Some(route_identity)))
     }
 
     pub fn continue_with_question<R: Runtime + 'static>(
@@ -3371,6 +3671,19 @@ mod tests {
                 .result
         }
 
+        fn commit_terminal_for_test(
+            &self,
+            ticket: &RequestTicket,
+            terminal: TerminalKind,
+        ) -> TransitionResult {
+            self.inner
+                .state
+                .lock()
+                .commit_terminal_with_context(ticket, terminal)
+                .unwrap()
+                .result
+        }
+
         fn cancel_locked_for_test(
             &self,
             session_id: &str,
@@ -4414,6 +4727,417 @@ mod tests {
         )
     }
 
+    /// A service whose Ask action has a working provider/model route, plus
+    /// that action's id.
+    fn ask_service() -> (ActionService, String) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.keep();
+        let repository = Arc::new(SettingsRepository::new(path.join("settings.json")).unwrap());
+        let fixture = configured_settings("provider-fixture", "fixture-model", ThinkingMode::Off);
+        let mut actions = fixture.actions.clone();
+        let ask = actions
+            .iter_mut()
+            .find(|action| action.kind == ActionKind::Ask)
+            .expect("default ask action");
+        ask.enabled = true;
+        ask.provider_id = Some("provider-fixture".to_owned());
+        ask.model_id = Some("fixture-model".to_owned());
+        let ask_id = ask.id.clone();
+        repository
+            .update(crate::models::SettingsUpdate {
+                providers: Some(fixture.providers.clone()),
+                actions: Some(actions),
+                ..Default::default()
+            })
+            .unwrap();
+        (ActionService::new(repository).unwrap(), ask_id)
+    }
+
+    /// Opens an Ask session already holding `committed` as its conversation.
+    fn seed_ask_session(
+        service: &ActionService,
+        session_id: &str,
+        ask_id: &str,
+        ask_system: &str,
+        committed: Vec<ChatMessage>,
+    ) {
+        let mut request = initial_request();
+        request.session_id = session_id.to_owned();
+        request.window_label = format!("result/{session_id}");
+        request.action_id = ask_id.to_owned();
+        let mut state = service.inner.state.lock();
+        let ticket = state
+            .sessions
+            .open_completed_without_generation(InitialReservationInput {
+                session_id: request.session_id.clone(),
+                window_label: request.window_label.clone(),
+                request_id: Uuid::new_v4().to_string(),
+                action_id: request.action_id.clone(),
+            })
+            .unwrap();
+        state.contexts.insert(
+            ticket.session_id.clone(),
+            ActionSessionContext {
+                session_generation: ticket.session_generation,
+                request_generation: ticket.request_generation,
+                frozen_request: FrozenActionRequest::from(&request),
+                route: fixture_route("fixture-model"),
+                last_messages: committed.clone(),
+                committed_messages: committed,
+                ask_system: Some(ask_system.to_owned()),
+            },
+        );
+    }
+
+    #[test]
+    fn stopped_answer_joins_the_committed_conversation() {
+        let (service, ask_id) = ask_service();
+        let committed = vec![
+            ChatMessage::system("ask seed".to_owned()),
+            ChatMessage::user("第一问".to_owned()),
+            ChatMessage::assistant("第一答".to_owned()),
+        ];
+        seed_ask_session(&service, "ask-stop", &ask_id, "ask seed", committed);
+
+        let reservation = service
+            .inner
+            .state
+            .lock()
+            .reserve_continue(
+                "ask-stop",
+                Uuid::new_v4().to_string(),
+                "第二问".to_owned(),
+                Vec::new(),
+                tokio::time::Instant::now(),
+            )
+            .unwrap();
+        let settings = service.inner.settings.get_settings();
+        let resolved = resolve_request_config(
+            &reservation.seed,
+            &settings,
+            &reservation.reservation.ticket,
+        )
+        .unwrap();
+        assert_eq!(
+            service
+                .commit_prepared_for_test(&reservation.reservation.ticket, resolved.session_data),
+            TransitionResult::Applied
+        );
+        service.submit_delta_for_test(&reservation.reservation.ticket, "半句回答");
+        assert_eq!(
+            service
+                .commit_terminal_for_test(&reservation.reservation.ticket, TerminalKind::Cancelled),
+            TransitionResult::Applied
+        );
+
+        let context = service.context_for_test("ask-stop").unwrap();
+        assert_eq!(context.committed_messages.len(), 5);
+        assert_eq!(context.committed_messages[3].content, "第二问");
+        assert_eq!(context.committed_messages[4].content, "半句回答");
+
+        // The next question continues from the stopped answer instead of
+        // silently dropping it.
+        let next = service
+            .inner
+            .state
+            .lock()
+            .reserve_continue(
+                "ask-stop",
+                Uuid::new_v4().to_string(),
+                "继续".to_owned(),
+                Vec::new(),
+                tokio::time::Instant::now(),
+            )
+            .unwrap();
+        let resolved =
+            resolve_request_config(&next.seed, &settings, &next.reservation.ticket).unwrap();
+        assert_eq!(resolved.session_data.last_messages.len(), 6);
+        assert_eq!(resolved.session_data.last_messages[5].content, "继续");
+    }
+
+    #[test]
+    fn failed_question_can_be_withdrawn_for_editing() {
+        let (service, ask_id) = ask_service();
+        let committed = vec![
+            ChatMessage::system("ask seed".to_owned()),
+            ChatMessage::user("第一问".to_owned()),
+            ChatMessage::assistant("第一答".to_owned()),
+        ];
+        seed_ask_session(&service, "ask-retract", &ask_id, "ask seed", committed);
+        let image = ChatImage {
+            name: "截图 1".to_owned(),
+            media_type: "image/jpeg".to_owned(),
+            data: "aGVsbG8=".to_owned(),
+        };
+        let reservation = service
+            .inner
+            .state
+            .lock()
+            .reserve_continue(
+                "ask-retract",
+                Uuid::new_v4().to_string(),
+                "写错了的问题".to_owned(),
+                vec![image.clone()],
+                tokio::time::Instant::now(),
+            )
+            .unwrap();
+        let settings = service.inner.settings.get_settings();
+        let resolved = resolve_request_config(
+            &reservation.seed,
+            &settings,
+            &reservation.reservation.ticket,
+        )
+        .unwrap();
+        assert_eq!(
+            service
+                .commit_prepared_for_test(&reservation.reservation.ticket, resolved.session_data),
+            TransitionResult::Applied
+        );
+        assert_eq!(
+            service.commit_terminal_for_test(
+                &reservation.reservation.ticket,
+                TerminalKind::Error {
+                    code: "network".to_owned(),
+                    message: "boom".to_owned(),
+                    retryable: true,
+                }
+            ),
+            TransitionResult::Applied
+        );
+
+        let (snapshot, route, question) = service.retract_ask_question("ask-retract").unwrap();
+        assert_eq!(snapshot.status, ActionSnapshotStatus::Completed);
+        assert!(snapshot.content.is_empty());
+        assert_eq!(snapshot.transcript.len(), 2);
+        assert_eq!(snapshot.transcript[1].content, "第一答");
+        assert_eq!(question.content, "写错了的问题");
+        assert_eq!(question.images, vec![image]);
+        assert!(route.is_some());
+        let context = service.context_for_test("ask-retract").unwrap();
+        assert_eq!(context.last_messages.len(), 3);
+        assert_eq!(context.committed_messages.len(), 3);
+
+        // The edited question goes back through the ordinary continue path.
+        let next = service
+            .inner
+            .state
+            .lock()
+            .reserve_continue(
+                "ask-retract",
+                Uuid::new_v4().to_string(),
+                "改好的问题".to_owned(),
+                Vec::new(),
+                tokio::time::Instant::now(),
+            )
+            .unwrap();
+        let resolved =
+            resolve_request_config(&next.seed, &settings, &next.reservation.ticket).unwrap();
+        assert_eq!(
+            resolved.session_data.last_messages.last().unwrap().content,
+            "改好的问题"
+        );
+        assert_eq!(
+            service.commit_prepared_for_test(&next.reservation.ticket, resolved.session_data),
+            TransitionResult::Applied
+        );
+        service.submit_delta_for_test(&next.reservation.ticket, "改好的回答");
+        assert_eq!(
+            service.commit_terminal_for_test(&next.reservation.ticket, TerminalKind::Completed),
+            TransitionResult::Applied
+        );
+
+        // A finished answer can be edited too: the last committed pair is
+        // removed and its question comes back.
+        let (snapshot, _, question) = service.retract_ask_question("ask-retract").unwrap();
+        assert_eq!(question.content, "改好的问题");
+        assert_eq!(snapshot.transcript.len(), 2);
+        assert_eq!(snapshot.transcript[1].content, "第一答");
+        let context = service.context_for_test("ask-retract").unwrap();
+        assert_eq!(context.committed_messages.len(), 3);
+        assert_eq!(context.last_messages.len(), 3);
+    }
+
+    #[test]
+    fn in_place_switch_keeps_the_session_ready_for_the_next_question() {
+        let (service, ask_id) = ask_service();
+        seed_ask_session(&service, "ask-ready", &ask_id, "ask seed", Vec::new());
+        let begin = service.begin_ready_for_test("ask-ready").unwrap();
+        assert_eq!(
+            service
+                .inner
+                .state
+                .lock()
+                .sessions
+                .ack_ready(begin.ack)
+                .result,
+            TransitionResult::Applied
+        );
+
+        let restored = RestoredAskConversation {
+            provider_id: "provider-fixture".to_owned(),
+            model_id: "fixture-model".to_owned(),
+            ask_system: "历史系统提示".to_owned(),
+            source_text: "选中的句子".to_owned(),
+            turns: vec![
+                crate::ask_history::RestoredAskTurn {
+                    role: "user".to_owned(),
+                    content: "第一问".to_owned(),
+                    images: Vec::new(),
+                },
+                crate::ask_history::RestoredAskTurn {
+                    role: "assistant".to_owned(),
+                    content: "第一答".to_owned(),
+                    images: Vec::new(),
+                },
+            ],
+        };
+        service
+            .load_ask_conversation("ask-ready", restored)
+            .expect("in-place switch");
+
+        let reservation = service
+            .inner
+            .state
+            .lock()
+            .reserve_continue(
+                "ask-ready",
+                Uuid::new_v4().to_string(),
+                "下一问".to_owned(),
+                Vec::new(),
+                tokio::time::Instant::now(),
+            )
+            .unwrap();
+        let settings = service.inner.settings.get_settings();
+        let resolved = resolve_request_config(
+            &reservation.seed,
+            &settings,
+            &reservation.reservation.ticket,
+        )
+        .unwrap();
+        assert_eq!(
+            service
+                .commit_prepared_for_test(&reservation.reservation.ticket, resolved.session_data),
+            TransitionResult::Applied
+        );
+
+        // The acknowledged window must still receive events, and the rewound
+        // conversation restarts numbering at 1 so the renderer does not see a
+        // gap and strand the request on "waiting for the model".
+        let mut state = service.inner.state.lock();
+        let lease = state
+            .sessions
+            .acquire_flusher("ask-ready")
+            .expect("acknowledged window keeps flushing");
+        let emit = state.sessions.next_emit(&lease).expect("started event");
+        assert_eq!(emit.event.sequence, crate::models::EventSequence(1));
+        assert!(matches!(
+            emit.event.payload,
+            ActionStreamPayload::Started { .. }
+        ));
+        state.sessions.finish_emit(&lease, &emit, EmitOutcome::Sent);
+    }
+
+    #[test]
+    fn in_place_switch_revives_a_pending_handshake() {
+        let (service, ask_id) = ask_service();
+        seed_ask_session(&service, "ask-pending", &ask_id, "ask seed", Vec::new());
+        // Completion kicks off a usage-refresh handshake; the user edits
+        // before that ack lands, so `ready` is false when the swap runs.
+        service.begin_ready_for_test("ask-pending").unwrap();
+
+        let restored = RestoredAskConversation {
+            provider_id: "provider-fixture".to_owned(),
+            model_id: "fixture-model".to_owned(),
+            ask_system: "历史系统提示".to_owned(),
+            source_text: "选中的句子".to_owned(),
+            turns: vec![
+                crate::ask_history::RestoredAskTurn {
+                    role: "user".to_owned(),
+                    content: "第一问".to_owned(),
+                    images: Vec::new(),
+                },
+                crate::ask_history::RestoredAskTurn {
+                    role: "assistant".to_owned(),
+                    content: "第一答".to_owned(),
+                    images: Vec::new(),
+                },
+            ],
+        };
+        service
+            .load_ask_conversation("ask-pending", restored)
+            .expect("in-place switch");
+
+        let reservation = service
+            .inner
+            .state
+            .lock()
+            .reserve_continue(
+                "ask-pending",
+                Uuid::new_v4().to_string(),
+                "下一问".to_owned(),
+                Vec::new(),
+                tokio::time::Instant::now(),
+            )
+            .unwrap();
+        let settings = service.inner.settings.get_settings();
+        let resolved = resolve_request_config(
+            &reservation.seed,
+            &settings,
+            &reservation.reservation.ticket,
+        )
+        .unwrap();
+        assert_eq!(
+            service
+                .commit_prepared_for_test(&reservation.reservation.ticket, resolved.session_data),
+            TransitionResult::Applied
+        );
+
+        let mut state = service.inner.state.lock();
+        let lease = state
+            .sessions
+            .acquire_flusher("ask-pending")
+            .expect("the swap must revive the pending-handshake window");
+        let emit = state.sessions.next_emit(&lease).expect("started event");
+        assert_eq!(emit.event.sequence, crate::models::EventSequence(1));
+        state.sessions.finish_emit(&lease, &emit, EmitOutcome::Sent);
+    }
+
+    #[test]
+    fn new_conversation_resets_the_session_and_reuses_the_original_seed() {
+        let (service, ask_id) = ask_service();
+        seed_ask_session(
+            &service,
+            "ask-new",
+            &ask_id,
+            "历史系统提示",
+            vec![
+                ChatMessage::system("历史系统提示".to_owned()),
+                ChatMessage::user("第一问".to_owned()),
+                ChatMessage::assistant("第一答".to_owned()),
+            ],
+        );
+
+        let (snapshot, route) = service
+            .reset_ask_conversation("ask-new", "原来的选中文本")
+            .unwrap();
+        assert_eq!(snapshot.status, ActionSnapshotStatus::Completed);
+        assert!(snapshot.content.is_empty());
+        assert!(snapshot.transcript.is_empty());
+        let route = route.expect("route identity");
+        assert_eq!(route.provider_id, "provider-fixture");
+        assert_eq!(route.model_id, "fixture-model");
+
+        let context = service.context_for_test("ask-new").unwrap();
+        assert!(context.committed_messages.is_empty());
+        assert!(context.last_messages.is_empty());
+        assert!(context
+            .ask_system
+            .as_deref()
+            .unwrap()
+            .contains("原来的选中文本"));
+        assert!(context.frozen_request.allow_empty_source);
+    }
+
     #[test]
     fn a_blank_ask_session_can_send_its_first_question() {
         let mut settings =
@@ -4765,6 +5489,48 @@ mod tests {
         assert!(!route.model_id.is_empty());
         assert!(usage.is_none());
         assert!(service.request_log_snapshot("missing").is_none());
+    }
+
+    #[test]
+    fn stored_conversation_switches_into_the_live_session() {
+        let (service, ask_id) = ask_service();
+        seed_ask_session(&service, "restored", &ask_id, "旧种子", Vec::new());
+        let restored = RestoredAskConversation {
+            provider_id: "provider-fixture".to_owned(),
+            model_id: "fixture-model".to_owned(),
+            ask_system: "历史系统提示".to_owned(),
+            source_text: "原来的选中文本".to_owned(),
+            turns: vec![
+                crate::ask_history::RestoredAskTurn {
+                    role: "user".to_owned(),
+                    content: "第一问".to_owned(),
+                    images: Vec::new(),
+                },
+                crate::ask_history::RestoredAskTurn {
+                    role: "assistant".to_owned(),
+                    content: "第一答".to_owned(),
+                    images: Vec::new(),
+                },
+            ],
+        };
+        let (snapshot, route) = service
+            .load_ask_conversation("restored", restored)
+            .expect("switch conversation");
+        assert_eq!(snapshot.status, ActionSnapshotStatus::Completed);
+        assert_eq!(snapshot.transcript.len(), 2);
+        assert_eq!(snapshot.transcript[0].content, "第一问");
+        assert_eq!(snapshot.transcript[1].content, "第一答");
+        let route = route.expect("route identity");
+        assert_eq!(route.provider_id, "provider-fixture");
+        assert_eq!(route.model_id, "fixture-model");
+
+        let context = service.context_for_test("restored").expect("context");
+        assert_eq!(context.committed_messages.len(), 3);
+        assert_eq!(context.committed_messages[0].content, "历史系统提示");
+        assert_eq!(context.committed_messages[1].content, "第一问");
+        assert_eq!(context.committed_messages[2].content, "第一答");
+        assert_eq!(context.ask_system.as_deref(), Some("历史系统提示"));
+        assert!(context.frozen_request.allow_empty_source);
     }
 
     #[test]

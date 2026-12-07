@@ -163,7 +163,8 @@ impl BallStore {
     }
 
     pub fn settings(&self) -> BallSettings {
-        BallSettings::from(&*self.state.lock())
+        let settings = BallSettings::from(&*self.state.lock());
+        settings
     }
 
     pub fn set_visible(&self, visible: bool) -> BallState {
@@ -226,7 +227,8 @@ impl BallStore {
 
     /// Whether the orb should currently be on screen.
     fn should_show(&self) -> bool {
-        self.state.lock().visible && !self.is_suppressed()
+        let visible = self.state.lock().visible;
+        visible && !self.is_suppressed()
     }
 
     fn persist(&self, state: BallState) {
@@ -322,7 +324,7 @@ pub fn toggle_menu(app: &AppHandle) -> Result<(), String> {
             return Ok(());
         }
     }
-    let Some(window) = app.get_webview_window(BALL_MENU_LABEL) else {
+    let Some(_window) = app.get_webview_window(BALL_MENU_LABEL) else {
         // First open: the window is created visible at its final position. A
         // `show()` right after `build()` races WebView2 creation on Windows
         // ("FailedToReceiveMessage") — the same trap the result window solves
@@ -340,7 +342,7 @@ pub fn toggle_menu(app: &AppHandle) -> Result<(), String> {
 
 fn create_menu_window(app: &AppHandle) -> tauri::Result<()> {
     BALL_MENU_READY.store(false, Ordering::Release);
-    let builder = WebviewWindowBuilder::new(
+    WebviewWindowBuilder::new(
         app,
         BALL_MENU_LABEL,
         WebviewUrl::App("ball/index.html?menu=1".into()),
@@ -466,8 +468,8 @@ fn menu_position(
 /// current suppression reasons.
 pub fn apply(app: &AppHandle, store: &BallStore) -> tauri::Result<()> {
     if !store.should_show() {
-        // Hiding instead of closing keeps the tray toggle and the
-        // fullscreen watcher instant; the WebView is reused on the way back.
+        // Hiding instead of closing keeps the tray toggle and the fullscreen
+        // watcher instant; the WebView is reused on the way back.
         hide_window(app);
         return Ok(());
     }

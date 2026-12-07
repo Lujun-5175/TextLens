@@ -1,4 +1,5 @@
 pub mod actions;
+mod ask_history;
 mod autostart;
 pub mod ball;
 mod clipboard;
@@ -184,6 +185,12 @@ pub fn run() {
             runtime::hide_toolbar,
             runtime::report_toolbar_size,
             runtime::begin_result_ready,
+            runtime::list_ask_conversations,
+            runtime::delete_ask_conversation,
+            runtime::clear_ask_conversations,
+            runtime::load_ask_conversation,
+            runtime::reset_ask_conversation,
+            runtime::retract_ask_question,
             runtime::ack_result_ready,
             runtime::prepare_result_reveal,
             runtime::commit_result_reveal,

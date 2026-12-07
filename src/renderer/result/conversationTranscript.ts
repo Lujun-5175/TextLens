@@ -100,6 +100,16 @@ export function patchStreamingAssistant(
   const current = turns[lastAssistantIndex]
   if (!current) return turns
   if (current.content === content && current.streaming === streaming) return turns
+  // A restored conversation arrives as transcript turns with an empty
+  // snapshot content. Do not erase the answer that is already on screen.
+  if (
+    content.length === 0 &&
+    !streaming &&
+    current.streaming === false &&
+    current.content.length > 0
+  ) {
+    return turns
+  }
   const next = turns.slice()
   next[lastAssistantIndex] = {
     ...current,

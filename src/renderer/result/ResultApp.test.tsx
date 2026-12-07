@@ -918,7 +918,7 @@ describe('ResultApp window interactions', () => {
   })
 
   it('restores an accepted follow-up question if streaming later fails', async () => {
-    const { continueAction, retryAction } = await renderResult(askCompletedSession)
+    const { continueAction } = await renderResult(askCompletedSession)
     const input = screen.getByRole('textbox', { name: '继续提问' })
     fireEvent.change(input, { target: { value: '继续说明失败原因' } })
     fireEvent.keyDown(input, { key: 'Enter' })
@@ -940,32 +940,8 @@ describe('ResultApp window interactions', () => {
     })
 
     await waitFor(() => expect(input).toHaveValue('继续说明失败原因'))
-
-    let resolveRetry!: (value: { accepted: true; requestId: string }) => void
-    const retryPromise = new Promise<{ accepted: true; requestId: string }>((resolve) => {
-      resolveRetry = resolve
-    })
-    retryAction.mockReturnValueOnce(retryPromise)
-    fireEvent.click(screen.getByRole('button', { name: '重试' }))
-    await waitFor(() => expect(retryAction).toHaveBeenCalled())
-
-    act(() => {
-      store.hydrateActionEventStore({
-        ...askCompletedSession,
-        requestId: 'request-followup-retry',
-        status: 'completed',
-        content: '重试后的回答',
-        errorMessage: '',
-        retryable: false
-      })
-    })
-    expect(input).toHaveValue('继续说明失败原因')
-
-    await act(async () => {
-      resolveRetry({ accepted: true, requestId: 'request-followup-retry' })
-      await retryPromise
-    })
-    await waitFor(() => expect(input).toHaveValue(''))
+    // Ask windows edit/resend instead of retrying: no footer 重试 button.
+    expect(screen.queryByRole('button', { name: '重试' })).not.toBeInTheDocument()
   })
 
   it('keeps the conversation scrollable while a follow-up waits for its first token', async () => {
@@ -1347,14 +1323,13 @@ describe('ResultApp window interactions', () => {
     expect(screen.queryByText('正在等待模型响应…')).not.toBeInTheDocument()
   })
 
-  it('retires a failed preparation even when its event arrives before accepted, so retry cannot erase the restored question', async () => {
+  it('keeps the restored question when preparation fails before the invoke resolves', async () => {
     const initial = resultSnapshot({ actionId: 'ask-ai', content: '已有答案', transcript: askTranscript([['问题A', '已有答案']]) })
     const accepted = deferred<{ accepted: true; requestId: string }>()
     const bridge = actionEventBridge()
-    const { api } = await renderResult(initial, settingsWithFontSize(), {
+    await renderResult(initial, settingsWithFontSize(), {
       onActionEvent: bridge.onActionEvent,
-      continueAction: vi.fn().mockReturnValue(accepted.promise),
-      retryAction: vi.fn().mockResolvedValue({ accepted: true, requestId: 'request-retry-a' })
+      continueAction: vi.fn().mockReturnValue(accepted.promise)
     })
     const store = await import('./actionEventStore')
     const stop = store.startActionEventStore('session-1')
@@ -1365,16 +1340,6 @@ describe('ResultApp window interactions', () => {
     await act(async () => accepted.resolve({ accepted: true, requestId: 'request-failed-b' }))
     await waitFor(() => expect(input).toHaveValue('问题B'))
     expect(screen.getByRole('alert')).toHaveTextContent('服务商已停用')
-    fireEvent.click(screen.getByRole('button', { name: '重试' }))
-    await waitFor(() => expect(api.retryAction).toHaveBeenCalledOnce())
-    const identity = { sessionId: 'session-1', sessionGeneration: 1, requestGeneration: 3, requestId: 'request-retry-a', actionId: 'ask-ai' }
-    act(() => {
-      bridge.emit({ ...identity, type: 'started', sequence: 5, question: '问题A', transcript: askTranscript([['问题A', '']], true) })
-      bridge.emit({ ...identity, type: 'delta', sequence: 6, delta: '重试A的答案' })
-      bridge.emit({ ...identity, type: 'completed', sequence: 7, lastContentSequence: 6, contentScalarCount: countUnicodeScalars('重试A的答案') })
-    })
-    await screen.findByText('重试A的答案')
-    expect(input).toHaveValue('问题B')
     stop()
   })
 
@@ -1395,12 +1360,11 @@ describe('ResultApp window interactions', () => {
       bridge.emit({ ...identity, type: 'completed', sequence: 3, lastContentSequence: 2, contentScalarCount: 2 })
     })
     await screen.findByText('回答')
-    expect(screen.getByRole('button', { name: '重试' })).toBeDisabled()
     fireEvent.keyDown(window, { key: 'r' })
     expect(api.retryAction).not.toHaveBeenCalled()
     await act(async () => accepted.resolve({ accepted: true, requestId: 'fast-request' }))
     await waitFor(() => expect(input).not.toBeDisabled())
-    expect(screen.getByRole('button', { name: '重试' })).not.toBeDisabled()
+    expect(screen.queryByRole('button', { name: '重试' })).not.toBeInTheDocument()
     stop()
   })
 
@@ -1691,5 +1655,339 @@ describe('ResultApp token usage', () => {
     const { bootstrap } = await renderResult(noUsage)
     await waitFor(() => expect(bootstrap.recover).toHaveBeenCalled())
     expect(screen.queryByTestId('result-usage')).not.toBeInTheDocument()
+  })
+})
+
+describe('ResultApp in-place Ask conversation switching', () => {
+  const historyItem = {
+    id: 'conversation-1',
+    title: '历史问题',
+    createdAt: '2026-12-06T08:00:00Z',
+    updatedAt: '2026-12-06T08:00:00Z',
+    providerId: 'openai-compatible',
+    modelId: 'model-1',
+    turnCount: 2,
+    hasImages: false
+  }
+
+  it('loads a stored conversation in place and clears the old draft', async () => {
+    const initial = resultSnapshot({
+      actionId: 'ask-ai',
+      content: '旧答案',
+      transcript: askTranscript([['旧问题', '旧答案']])
+    })
+    const loaded = resultSnapshot({
+      actionId: 'ask-ai',
+      content: '载入答案',
+      transcript: askTranscript([['历史问题', '载入答案']])
+    })
+    const loadAskConversation = vi.fn().mockResolvedValue(loaded)
+    await renderResult(initial, settingsWithFontSize(), {
+      listAskConversations: vi.fn().mockResolvedValue([historyItem]),
+      loadAskConversation
+    })
+
+    fireEvent.change(screen.getByRole('textbox', { name: '继续提问' }), {
+      target: { value: '没发出去的草稿' }
+    })
+    fireEvent.click(screen.getByRole('button', { name: '历史对话' }))
+    fireEvent.click(await screen.findByText('历史问题'))
+
+    await waitFor(() => {
+      expect(loadAskConversation).toHaveBeenCalledWith('session-1', 'conversation-1')
+    })
+    expect(await screen.findByText('载入答案')).toBeInTheDocument()
+    expect(screen.queryByText('旧答案')).not.toBeInTheDocument()
+    expect(screen.getByRole('textbox', { name: '继续提问' })).toHaveValue('')
+  })
+
+  it('refuses to switch while an answer is still streaming', async () => {
+    const streaming = resultSnapshot({
+      actionId: 'ask-ai',
+      status: 'streaming',
+      content: '',
+      transcript: askTranscript([['旧问题', '']], true)
+    })
+    const loadAskConversation = vi.fn()
+    await renderResult(streaming, settingsWithFontSize(), {
+      listAskConversations: vi.fn().mockResolvedValue([historyItem]),
+      loadAskConversation
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: '历史对话' }))
+    fireEvent.click(await screen.findByText('历史问题'))
+
+    expect(await screen.findByText(/正在生成回答/)).toBeInTheDocument()
+    expect(loadAskConversation).not.toHaveBeenCalled()
+  })
+
+  it('starts a new conversation in the same window', async () => {
+    const initial = resultSnapshot({
+      actionId: 'ask-ai',
+      content: '旧答案',
+      transcript: askTranscript([['旧问题', '旧答案']])
+    })
+    const fresh = resultSnapshot({
+      actionId: 'ask-ai',
+      content: '',
+      contentScalarCount: 0,
+      transcript: []
+    })
+    const resetAskConversation = vi.fn().mockResolvedValue(fresh)
+    await renderResult(initial, settingsWithFontSize(), {
+      listAskConversations: vi.fn().mockResolvedValue([historyItem]),
+      resetAskConversation
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: '历史对话' }))
+    fireEvent.click(await screen.findByRole('button', { name: '新对话' }))
+
+    await waitFor(() => {
+      expect(resetAskConversation).toHaveBeenCalledWith('session-1')
+    })
+    expect(screen.queryByText('旧答案')).not.toBeInTheDocument()
+  })
+
+  it('withdraws a failed question into the composer for editing', async () => {
+    const failed = resultSnapshot({
+      actionId: 'ask-ai',
+      status: 'error',
+      content: '',
+      contentScalarCount: 0,
+      errorMessage: 'API Key 无效',
+      retryable: true,
+      transcript: askTranscript([['第一问', '第一答'], ['写错了', '']])
+    })
+    const restored = resultSnapshot({
+      actionId: 'ask-ai',
+      content: '第一答',
+      transcript: askTranscript([['第一问', '第一答']])
+    })
+    const retractAskQuestion = vi.fn().mockResolvedValue({
+      snapshot: restored,
+      question: '写错了',
+      images: [{ name: '截图 1', mediaType: 'image/jpeg', data: 'aGVsbG8=' }]
+    })
+    await renderResult(failed, settingsWithFontSize(), { retractAskQuestion })
+
+    fireEvent.click(await screen.findByRole('button', { name: '编辑这条问题' }))
+
+    await waitFor(() => {
+      expect(retractAskQuestion).toHaveBeenCalledWith('session-1')
+    })
+    expect(screen.getByRole('textbox', { name: '继续提问' })).toHaveValue('写错了')
+    expect(screen.getByText('截图 1')).toBeInTheDocument()
+    expect(screen.queryByText('写错了', { selector: '.result-turn__content' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '重试' })).not.toBeInTheDocument()
+  })
+
+  it('keeps the composer enabled after the user stops a stream', async () => {
+    await renderResult(resultSnapshot({
+      actionId: 'ask-ai',
+      status: 'cancelled',
+      content: '半句回答',
+      transcript: askTranscript([['问题', '半句回答']])
+    }))
+
+    expect(await screen.findByText(/本次生成已停止/)).toBeInTheDocument()
+    const input = screen.getByRole('textbox', { name: '继续提问' })
+    expect(input).not.toBeDisabled()
+  })
+
+  it('unblocks the composer when a request is cancelled before it starts', async () => {
+    const initial = resultSnapshot({
+      actionId: 'ask-ai',
+      content: '已有答案',
+      transcript: askTranscript([['问题A', '已有答案']])
+    })
+    const accepted = deferred<{ accepted: true; requestId: string }>()
+    const bridge = actionEventBridge()
+    const recovered = resultSnapshot({
+      actionId: 'ask-ai',
+      status: 'cancelled',
+      content: '',
+      contentScalarCount: 0,
+      requestGeneration: 2,
+      requestId: 'request-b',
+      lastSequence: 4,
+      lastContentSequence: 0,
+      transcript: askTranscript([['问题A', '已有答案'], ['问题B', '']])
+    })
+    await renderResult(initial, settingsWithFontSize(), {
+      onActionEvent: bridge.onActionEvent,
+      continueAction: vi.fn().mockReturnValue(accepted.promise),
+      retryAction: vi.fn()
+    })
+    const store = await import('./actionEventStore')
+    store.startActionEventStore('session-1')
+
+    const input = screen.getByRole('textbox', { name: '继续提问' })
+    fireEvent.change(input, { target: { value: '问题B' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await act(async () => {
+      accepted.resolve({ accepted: true, requestId: 'request-b' })
+    })
+    // The native side accepted the request but the store has not seen it yet:
+    // the renderer marks it as still preparing, which is the state a stop
+    // lands in when pressed before the first token.
+    expect(input).toBeDisabled()
+
+    act(() => {
+      bridge.emit({
+        sessionId: 'session-1',
+        sessionGeneration: 1,
+        requestGeneration: 2,
+        requestId: 'request-b',
+        actionId: 'ask-ai',
+        type: 'cancelled',
+        sequence: 4
+      })
+    })
+    // The terminal arrived without a started event, so the store requests a
+    // resync; applying the recovered snapshot is what unblocks the renderer.
+    act(() => {
+      store.hydrateActionEventStore(recovered)
+    })
+
+    await waitFor(() => expect(input).not.toBeDisabled())
+    expect(screen.getByText(/本次生成已停止/)).toBeInTheDocument()
+  })
+
+  it('keeps the composer enabled after cancelling a running stream', async () => {
+    const initial = resultSnapshot({
+      actionId: 'ask-ai',
+      content: '已有答案',
+      transcript: askTranscript([['问题A', '已有答案']])
+    })
+    const bridge = actionEventBridge()
+    const { api } = await renderResult(initial, settingsWithFontSize(), {
+      onActionEvent: bridge.onActionEvent
+    })
+    const store = await import('./actionEventStore')
+    store.startActionEventStore('session-1')
+
+    const input = screen.getByRole('textbox', { name: '继续提问' })
+    fireEvent.change(input, { target: { value: '问题B' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => expect(api.continueAction).toHaveBeenCalled())
+
+    const identity = {
+      sessionId: 'session-1',
+      sessionGeneration: 1,
+      requestGeneration: 2,
+      requestId: 'request-followup',
+      actionId: 'ask-ai'
+    }
+    act(() => {
+      bridge.emit({
+        ...identity,
+        type: 'started',
+        sequence: 4,
+        question: '问题B',
+        transcript: askTranscript([['问题A', '已有答案'], ['问题B', '']], true)
+      })
+      bridge.emit({ ...identity, type: 'delta', sequence: 5, delta: '半句' })
+      bridge.emit({ ...identity, type: 'cancelled', sequence: 6 })
+    })
+
+    await waitFor(() => expect(input).not.toBeDisabled())
+    expect(screen.getByText(/本次生成已停止/)).toBeInTheDocument()
+    // The cancelled question comes back as an editable draft, and the next
+    // question must actually be accepted (not just look enabled).
+    expect(input).toHaveValue('问题B')
+    fireEvent.change(input, { target: { value: '继续问' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => expect(api.continueAction).toHaveBeenCalledTimes(2))
+    expect(api.continueAction).toHaveBeenLastCalledWith('session-1', '继续问', [])
+  })
+
+  it('turns the composer arrow into a stop control while streaming', async () => {
+    const streaming = resultSnapshot({
+      actionId: 'ask-ai',
+      status: 'streaming',
+      content: '',
+      contentScalarCount: 0,
+      transcript: askTranscript([['问题', '']], true)
+    })
+    const { api } = await renderResult(streaming)
+
+    expect(screen.queryByRole('button', { name: '发送问题' })).not.toBeInTheDocument()
+    const stop = screen.getByRole('button', { name: '停止生成' })
+    expect(stop).toHaveClass('result-composer__send--stop')
+    // The text footer button moved into the composer; Ask has no retry.
+    expect(screen.queryByRole('button', { name: '停止' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '重试' })).not.toBeInTheDocument()
+
+    fireEvent.click(stop)
+    await waitFor(() => expect(api.cancelAction).toHaveBeenCalledWith('session-1'))
+  })
+
+  it('offers stop while the first question is still being accepted', async () => {
+    const accepted = deferred<{ accepted: true; requestId: string }>()
+    const { api } = await renderResult(askCompletedSession, settingsWithFontSize(), {
+      continueAction: vi.fn().mockReturnValue(accepted.promise)
+    })
+    const input = screen.getByRole('textbox', { name: '继续提问' })
+    fireEvent.change(input, { target: { value: '还没开始的问题' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+
+    const stop = await screen.findByRole('button', { name: '停止生成' })
+    fireEvent.click(stop)
+    await waitFor(() => expect(api.cancelAction).toHaveBeenCalledWith('session-1'))
+
+    await act(async () => {
+      accepted.resolve({ accepted: true, requestId: 'request-pending' })
+    })
+  })
+
+  it('puts Ask copy under the answer instead of the composer footer', async () => {
+    await renderResult(askCompletedSession)
+
+    const copy = screen.getByRole('button', { name: '复制' })
+    expect(copy.closest('.result-turn__actions--assistant')).not.toBeNull()
+    expect(copy.closest('.result-actions')).toBeNull()
+    expect(copy).toHaveAttribute('title', '复制整个对话')
+  })
+
+  it('hides the answer copy while a request is still running', async () => {
+    await renderResult(resultSnapshot({
+      actionId: 'ask-ai',
+      status: 'streaming',
+      content: '',
+      contentScalarCount: 0,
+      transcript: askTranscript([['问题', '']], true)
+    }))
+
+    expect(screen.queryByRole('button', { name: '复制' })).not.toBeInTheDocument()
+  })
+
+  it('edits only the newest answered question', async () => {
+    const initial = resultSnapshot({
+      actionId: 'ask-ai',
+      content: '第二答',
+      transcript: askTranscript([['第一问', '第一答'], ['第二问', '第二答']])
+    })
+    const rewound = resultSnapshot({
+      actionId: 'ask-ai',
+      content: '第一答',
+      transcript: askTranscript([['第一问', '第一答']])
+    })
+    const retractAskQuestion = vi.fn().mockResolvedValue({
+      snapshot: rewound,
+      question: '第二问',
+      images: []
+    })
+    await renderResult(initial, settingsWithFontSize(), { retractAskQuestion })
+
+    const editButtons = await screen.findAllByRole('button', { name: '编辑这条问题' })
+    expect(editButtons).toHaveLength(1)
+    fireEvent.click(editButtons[0]!)
+
+    await waitFor(() => {
+      expect(retractAskQuestion).toHaveBeenCalledWith('session-1')
+    })
+    expect(screen.getByRole('textbox', { name: '继续提问' })).toHaveValue('第二问')
+    expect(screen.queryByText('第二答')).not.toBeInTheDocument()
+    expect(screen.getByText('第一问')).toBeInTheDocument()
   })
 })

@@ -94,5 +94,8 @@ export function describeAttachment(draft: AttachmentDraft): string {
   const size = draft.bytes >= 1024 * 1024
     ? `${(draft.bytes / (1024 * 1024)).toFixed(1)} MB`
     : `${Math.max(1, Math.round(draft.bytes / 1024))} KB`
+  // Images restored from the native conversation store only carry their
+  // compressed bytes, not the decoded dimensions.
+  if (draft.width <= 0 || draft.height <= 0) return size
   return `${draft.width}×${draft.height} · ${size}`
 }

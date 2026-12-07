@@ -308,14 +308,20 @@ impl SessionTable {
         }
     }
 
-    pub(super) fn completed_content_for(&self, ticket: &RequestTicket) -> Option<&str> {
+    /// The streamed text of a request that ended, whether the model finished
+    /// or the user stopped it. A stopped answer keeps everything it had
+    /// already delivered and joins the committed conversation.
+    pub(super) fn terminal_content_for(&self, ticket: &RequestTicket) -> Option<&str> {
         let SessionEntry::Open(state) = self.entries.get(&ticket.session_id)? else {
             return None;
         };
         (state.snapshot.session_generation == ticket.session_generation
             && state.snapshot.request_generation == ticket.request_generation
-            && state.snapshot.status == ActionSnapshotStatus::Completed)
-            .then_some(state.snapshot.content.as_str())
+            && matches!(
+                state.snapshot.status,
+                ActionSnapshotStatus::Completed | ActionSnapshotStatus::Cancelled
+            ))
+        .then_some(state.snapshot.content.as_str())
     }
 
     pub(super) fn reserve_initial(
@@ -527,10 +533,18 @@ impl SessionTable {
                     | ActionSnapshotStatus::Cancelled
                     | ActionSnapshotStatus::Error
             ),
-            ReservationKind::Continue => {
-                state.snapshot.status == ActionSnapshotStatus::Completed
-                    && (!state.snapshot.content.is_empty() || state.allow_continue_without_content)
-            }
+            ReservationKind::Continue => match state.snapshot.status {
+                ActionSnapshotStatus::Completed => {
+                    !state.snapshot.content.is_empty() || state.allow_continue_without_content
+                }
+                // Stopping a stream is a user decision, not a failed turn: the
+                // partial answer is committed to the context on cancellation,
+                // so the next question can follow it. Ask sessions are the
+                // only caller that exposes this; other actions still gate
+                // follow-ups on a completed answer in the renderer.
+                ActionSnapshotStatus::Cancelled => true,
+                _ => false,
+            },
             ReservationKind::Initial => false,
         };
         if !eligible {
@@ -1044,6 +1058,62 @@ impl SessionTable {
             })
             .map(|usage| usage.usage);
         Some((snapshot, usage))
+    }
+
+    /// Seeds the display transcript of a restored completed session. The
+    /// restored conversation has no `started` event to build it from.
+    pub(super) fn seed_transcript(
+        &mut self,
+        session_id: &str,
+        transcript: Vec<crate::models::TranscriptTurn>,
+    ) -> bool {
+        let Some(SessionEntry::Open(state)) = self.entries.get_mut(session_id) else {
+            return false;
+        };
+        state.snapshot.transcript = transcript;
+        true
+    }
+
+    /// Replaces the live Ask conversation in place: no new window, no new
+    /// session. The next question continues from the restored messages.
+    pub(super) fn seed_restored_conversation(
+        &mut self,
+        session_id: &str,
+        transcript: Vec<crate::models::TranscriptTurn>,
+    ) -> Result<ActionSnapshot, SessionError> {
+        let Some(SessionEntry::Open(state)) = self.entries.get_mut(session_id) else {
+            return Err(SessionError::Ended);
+        };
+        if !matches!(state.request_slot, RequestSlot::Vacant) {
+            return Err(SessionError::Busy);
+        }
+        // The caller is the live, already-hydrated window. A usage-refresh
+        // handshake may be in flight, and this swap invalidates its ack, so
+        // preserving `ready` can leave the session permanently unable to
+        // flush. Mark it deliverable now: the renderer hydrates the returned
+        // snapshot before it can send anything.
+        state.snapshot.status = ActionSnapshotStatus::Completed;
+        state.snapshot.content.clear();
+        state.snapshot.thinking_content.clear();
+        state.snapshot.last_sequence = EventSequence::NONE;
+        state.snapshot.last_content_sequence = EventSequence::NONE;
+        state.snapshot.content_scalar_count = 0;
+        state.snapshot.generation_notice = None;
+        state.snapshot.error_code = None;
+        state.snapshot.error_message = None;
+        state.snapshot.retryable = false;
+        state.snapshot.preparation_failure = None;
+        state.snapshot.transcript = transcript;
+        state.allow_continue_without_content = true;
+        state.usage = None;
+        state.pending_events.clear();
+        // The snapshot was rewound to sequence 0; restart event numbering with
+        // it or the renderer sees a gap and never applies the new request.
+        state.next_sequence = EventSequence::NONE;
+        state.snapshot_absorbed_through = EventSequence::NONE;
+        state.ready = true;
+        state.pending_handshake = None;
+        Ok(state.snapshot.clone())
     }
 
     pub(super) fn begin_ready(
@@ -3408,15 +3478,24 @@ mod tests {
             SessionError::Busy
         );
 
-        for status in [ActionSnapshotStatus::Cancelled, ActionSnapshotStatus::Error] {
-            let mut table = terminal_table("continue-ineligible", status, "answer");
-            assert_eq!(
-                table
-                    .reserve_continue("continue-ineligible", "continue".to_owned())
-                    .unwrap_err(),
-                SessionError::Ineligible
-            );
-        }
+        // Stopping a stream is a user decision, not a failed turn: the partial
+        // answer was committed, so the next question may follow it.
+        let mut cancelled = terminal_table(
+            "continue-cancelled",
+            ActionSnapshotStatus::Cancelled,
+            "answer",
+        );
+        assert!(cancelled
+            .reserve_continue("continue-cancelled", "continue".to_owned())
+            .is_ok());
+        let mut errored =
+            terminal_table("continue-ineligible", ActionSnapshotStatus::Error, "answer");
+        assert_eq!(
+            errored
+                .reserve_continue("continue-ineligible", "continue".to_owned())
+                .unwrap_err(),
+            SessionError::Ineligible
+        );
         let mut empty_completed =
             terminal_table("empty-completed", ActionSnapshotStatus::Completed, "");
         assert_eq!(
@@ -3465,6 +3544,38 @@ mod tests {
         assert!(table
             .reserve_continue("ask-session", "first-question".to_owned())
             .is_ok());
+    }
+
+    #[test]
+    fn restored_session_seeds_its_display_transcript() {
+        let mut table = SessionTable::default();
+        table
+            .open_completed_without_generation(InitialReservationInput {
+                session_id: "ask-session".to_owned(),
+                window_label: "result/ask-session".to_owned(),
+                request_id: "ask-open".to_owned(),
+                action_id: "ask-ai".to_owned(),
+            })
+            .unwrap();
+        let transcript = vec![crate::models::TranscriptTurn {
+            id: "restored:turn:0".to_owned(),
+            role: crate::models::TranscriptRole::User,
+            content: "历史问题".to_owned(),
+            attachments: vec!["截图 1".to_owned()],
+            streaming: false,
+            scalar_count: 4,
+        }];
+        assert!(table.seed_transcript("ask-session", transcript));
+
+        let begin = table
+            .begin_ready("ask-session", "result/ask-session")
+            .unwrap();
+        assert_eq!(begin.snapshot.transcript.len(), 1);
+        assert_eq!(begin.snapshot.transcript[0].content, "历史问题");
+        assert_eq!(
+            begin.snapshot.transcript[0].attachments,
+            vec!["截图 1".to_owned()]
+        );
     }
 
     #[test]

@@ -833,10 +833,17 @@ body,
 }
 
 .result-turn--user {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
   width: fit-content;
   max-width: 84%;
-  padding: 8px 12px;
   margin-left: auto;
+}
+
+/* The bubble carries the sent message; the action row sits below it. */
+.result-turn__bubble {
+  padding: 8px 12px;
   background: var(--accent-soft);
   background: color-mix(in srgb, var(--accent) 14%, var(--surface-solid));
   border: 1px solid var(--accent);
@@ -846,6 +853,38 @@ body,
   border-bottom-right-radius: var(--radius-xs);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.result-turn__actions {
+  display: flex;
+  gap: 2px;
+  margin-top: 2px;
+}
+
+/* The answer's action row sits under the assistant text, left-aligned. */
+.result-turn__actions--assistant {
+  justify-content: flex-start;
+  margin-top: 4px;
+  padding-left: 2px;
+}
+
+.result-turn__edit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+}
+
+.result-turn__edit:hover {
+  color: var(--text);
+  background: var(--surface-muted);
 }
 
 .result-turn--assistant {
@@ -1575,8 +1614,14 @@ body,
 }
 
 .result-composer__send--stop {
-  color: var(--danger);
-  background: var(--danger-soft);
+  color: #fff;
+  /* The theme's --danger is a soft error tint in dark mode; the stop control
+     is a primary action and should read as red. */
+  background: #d64545;
+}
+
+.result-composer__send--stop:hover:not(:disabled) {
+  filter: brightness(0.92);
 }
 
 /* Ask sessions are a conversation: the input is the primary control, not a
@@ -1859,4 +1904,159 @@ body,
 .result-usage {
   margin-left: 8px;
   white-space: nowrap;
+}
+
+/* Ask conversation history: a header popover, not a permanent sidebar, so a
+   narrow result window keeps all of its width for the answer. */
+.result-history {
+  position: relative;
+  display: inline-flex;
+  flex: 0 0 auto;
+}
+
+.result-history__trigger.is-open {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.result-history__menu {
+  /* Viewport-anchored, not trigger-anchored: the trigger sits in the middle
+     of the heading and a 300px panel opening leftward from it was clipped by
+     the window edge. Fixed to the top-right always fits. */
+  position: fixed;
+  top: 36px;
+  right: 8px;
+  z-index: var(--z-popover);
+  display: flex;
+  flex-direction: column;
+  width: min(300px, calc(100vw - 16px));
+  max-height: min(360px, calc(100vh - 44px));
+  overflow: hidden;
+  background: var(--surface-solid);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+}
+
+.result-history__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  border-bottom: 1px solid var(--border);
+}
+
+.result-history__privacy {
+  color: var(--text-tertiary);
+}
+
+.result-history__list {
+  padding: 4px;
+  overflow-y: auto;
+}
+
+.result-history__row {
+  display: flex;
+  align-items: stretch;
+  border-radius: var(--radius-sm);
+}
+
+.result-history__row:hover {
+  background: var(--surface-muted);
+}
+
+.result-history__open {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 7px 8px;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+}
+
+.result-history__title {
+  overflow: hidden;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.result-history__meta {
+  overflow: hidden;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.result-history__delete {
+  flex: 0 0 auto;
+  width: 30px;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+}
+
+.result-history__delete:hover,
+.result-history__delete:focus-visible {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.result-history__state {
+  margin: 0;
+  padding: 16px 10px;
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+  text-align: center;
+}
+
+.result-history__footer {
+  display: flex;
+  gap: 6px;
+  padding: 4px 8px;
+  border-top: 1px solid var(--border);
+}
+
+.result-history__new,
+.result-history__clear {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 5px;
+  font-size: var(--text-xs);
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+}
+
+.result-history__new {
+  color: var(--accent);
+}
+
+.result-history__clear {
+  color: var(--text-secondary);
+}
+
+.result-history__new:hover,
+.result-history__clear:hover {
+  background: var(--surface-muted);
+}
+
+.result-history__clear.is-confirming {
+  color: var(--danger);
+  background: var(--danger-soft);
 }

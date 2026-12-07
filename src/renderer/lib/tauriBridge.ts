@@ -15,6 +15,7 @@ import {
   TAURI_COMMANDS,
   TAURI_EVENTS,
   type AccessibilityStatus,
+  type AskConversationSummary,
   type BallSettings,
   type BallSettingsUpdate,
   type ActionStreamEvent,
@@ -28,6 +29,7 @@ import {
   type ResultHistoryEntry,
   type ResultReadyAck,
   type ResultSessionSnapshot,
+  type RetractedAskQuestion,
   type RunActionResult,
   type SelectionPayload,
   type OpenSettingsOptions,
@@ -517,6 +519,48 @@ export function installTauriBridge(): void {
     },
     async clearResultHistory(): Promise<void> {
       await invoke(TAURI_COMMANDS.clearResultHistory)
+    },
+    async listAskConversations(): Promise<AskConversationSummary[]> {
+      const payload = await invoke<unknown>(TAURI_COMMANDS.listAskConversations)
+      return Array.isArray(payload) ? (payload as AskConversationSummary[]) : []
+    },
+    async deleteAskConversation(id: string): Promise<boolean> {
+      return await invoke<boolean>(TAURI_COMMANDS.deleteAskConversation, { id })
+    },
+    async clearAskConversations(): Promise<void> {
+      await invoke(TAURI_COMMANDS.clearAskConversations)
+    },
+    async loadAskConversation(
+      sessionId: string,
+      conversationId: string
+    ): Promise<ResultSessionSnapshot> {
+      const payload = await invoke<unknown>(TAURI_COMMANDS.loadAskConversation, {
+        sessionId,
+        conversationId
+      })
+      return resultSessionSnapshotSchema.parse(payload)
+    },
+    async resetAskConversation(sessionId: string): Promise<ResultSessionSnapshot> {
+      const payload = await invoke<unknown>(TAURI_COMMANDS.resetAskConversation, { sessionId })
+      return resultSessionSnapshotSchema.parse(payload)
+    },
+    async retractAskQuestion(sessionId: string): Promise<RetractedAskQuestion> {
+      const payload = await invoke<unknown>(TAURI_COMMANDS.retractAskQuestion, { sessionId })
+      if (!payload || typeof payload !== 'object') {
+        throw new Error('撤回问题失败：响应无效')
+      }
+      const record = payload as {
+        snapshot?: unknown
+        question?: unknown
+        images?: unknown
+      }
+      return {
+        snapshot: resultSessionSnapshotSchema.parse(record.snapshot),
+        question: typeof record.question === 'string' ? record.question : '',
+        images: Array.isArray(record.images)
+          ? (record.images as ChatImageAttachment[])
+          : []
+      }
     },
     async quitApp() {
       await invoke(TAURI_COMMANDS.quitApp)

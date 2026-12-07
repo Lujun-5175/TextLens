@@ -1,3 +1,4 @@
+import type { AskConversationSummary } from './askHistory'
 import type { BallSettings, BallSettingsUpdate } from './ball'
 import type {
   ActionStreamEvent,
@@ -72,6 +73,14 @@ export interface ChatImageAttachment {
   name: string
   mediaType: string
   data: string
+}
+
+/** Result of withdrawing a failed question: the session snapshot plus the
+ * question and its images, ready to be put back into the composer. */
+export interface RetractedAskQuestion {
+  snapshot: ResultSessionSnapshot
+  question: string
+  images: ChatImageAttachment[]
 }
 
 export interface WindowTextLensApi {
@@ -172,6 +181,18 @@ export interface WindowTextLensApi {
   copyResultHistoryEntry?(id: string): Promise<void>
   /** Settings window only: delete every stored result. */
   clearResultHistory?(): Promise<void>
+  /** Result window only: newest-first locally stored Ask conversations. */
+  listAskConversations?(): Promise<AskConversationSummary[]>
+  /** Result window only: delete one stored Ask conversation. */
+  deleteAskConversation?(id: string): Promise<boolean>
+  /** Result window only: delete every stored Ask conversation and its images. */
+  clearAskConversations?(): Promise<void>
+  /** Result window only: switch the current window to a stored conversation. */
+  loadAskConversation?(sessionId: string, conversationId: string): Promise<ResultSessionSnapshot>
+  /** Result window only: clear this window back to a fresh conversation. */
+  resetAskConversation?(sessionId: string): Promise<ResultSessionSnapshot>
+  /** Result window only: withdraw the last question into the composer. */
+  retractAskQuestion?(sessionId: string): Promise<RetractedAskQuestion>
   quitApp?(): Promise<void>
   onSelection(listener: (selection: SelectionPayload) => void): Unsubscribe
   onActionEvent(listener: (event: ActionStreamEvent) => void): Unsubscribe

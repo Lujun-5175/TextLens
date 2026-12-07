@@ -28,7 +28,10 @@ use uuid::Uuid;
 #[cfg(target_os = "windows")]
 use crate::models::ApplicationCloseBehavior;
 use crate::{
-    actions::{ActionBeginReady, ActionService, ActionServiceError, SessionRouteIdentity},
+    actions::{
+        ActionBeginReady, ActionService, ActionServiceError, ChatRole, RestoredAskConversation,
+        SessionRouteIdentity,
+    },
     clipboard,
     models::{
         ActionKind, ActionNotice, ActionSnapshotStatus, ConnectionTestResult, CreateProviderInput,
@@ -547,6 +550,19 @@ fn blank_ask_selection(cursor: WindowPoint) -> CurrentSelection {
     }
 }
 
+/// A restored conversation has no live selection: keep the original source
+/// text for the "显示原文" panel, but never claim a real selection's lease.
+fn restored_ask_selection(text: String, cursor: WindowPoint) -> CurrentSelection {
+    let mut selection = blank_ask_selection(cursor);
+    selection.id = format!("restored-ask-{}", Uuid::new_v4());
+    selection.payload.text = text;
+    selection.payload.source_app = SourceApplication {
+        bundle_id: String::new(),
+        name: "历史对话".to_owned(),
+    };
+    selection
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum SelectionDismissal {
     Stale,
@@ -615,6 +631,10 @@ pub struct ResultSessionSnapshot {
 #[derive(Debug, Clone)]
 struct ResultSessionMeta {
     selection: CurrentSelection,
+    /// The selection the window was opened for. Loading a stored
+    /// conversation replaces `selection` with that conversation's source
+    /// text; a new in-place conversation returns to this original anchor.
+    origin_selection: CurrentSelection,
     action_id: String,
     pinned: bool,
     /// How this window closes. `Manual` must also survive an unrelated
@@ -628,6 +648,18 @@ struct ResultSessionMeta {
     history_request_id: Option<String>,
     /// Request whose metadata line was already written to the audit log.
     request_log_id: Option<String>,
+    /// Stored Ask conversation this session belongs to. Restored windows get
+    /// the original record id so their next turn updates that entry instead of
+    /// creating a second one.
+    history_id: Option<String>,
+    /// The conversation shown in this window was just deleted from the
+    /// history store. Closing the window must not write it back; the next
+    /// accepted question clears this and starts a fresh record.
+    history_deleted: bool,
+    /// The last question was just withdrawn for editing. Until the edited
+    /// question is really sent, closing the window leaves the stored
+    /// conversation untouched instead of saving the rewound state.
+    history_retracted: bool,
 }
 
 impl ResultSessionMeta {
@@ -660,7 +692,7 @@ impl ResultSessionMeta {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum ResultSessionStart {
     /// Start network generation immediately (translate/explain/summary/…).
     Execute,
@@ -1734,6 +1766,7 @@ impl RuntimeState {
             // Quitting mid-stream: the windows are going away with the
             // process, so this is the last chance to record the request.
             record_native_terminal_request_log(app, self, session_id);
+            record_ask_history(app, self, session_id);
             let _ = self.actions.cancel(app, session_id);
         }
 
@@ -1889,6 +1922,7 @@ impl RuntimeState {
                 .map_err(|error| error.to_string())?,
         };
 
+        // A new unpinned result replaces every existing unpinned one.
         self.close_unpinned_results(app);
         if self.result_sessions.lock().len() >= MAX_RESULT_SESSIONS {
             let _ = self.actions.cancel(app, &session_id);
@@ -1939,6 +1973,7 @@ impl RuntimeState {
         self.result_sessions.lock().insert(
             session_id.clone(),
             ResultSessionMeta {
+                origin_selection: selection.clone(),
                 selection,
                 action_id: action_id.to_owned(),
                 pinned: result.default_pinned,
@@ -1946,6 +1981,9 @@ impl RuntimeState {
                 action_taken_over: false,
                 history_request_id: None,
                 request_log_id: None,
+                history_id: None,
+                history_deleted: false,
+                history_retracted: false,
             },
         );
         let (reveal_sender, reveal_receiver) = oneshot::channel();
@@ -2078,6 +2116,7 @@ impl RuntimeState {
         // The renderer is about to disappear with the window; write the audit
         // line natively while the session and its route still exist.
         record_native_terminal_request_log(app, self, session_id);
+        record_ask_history(app, self, session_id);
         self.actions.clear_session(session_id);
         if let Some(meta) = self.result_sessions.lock().remove(session_id) {
             // Preserve the original selection's lease. This must not create a
@@ -2095,6 +2134,10 @@ impl RuntimeState {
         }
     }
 
+    /// Closes the window a restored conversation replaced, but only after the
+    /// replacement is on screen and focused. An orb-launched caller transfers
+    /// its suppression to the new window so the orb does not pop back between
+    /// the two.
     pub fn handle_window_event(&self, app: &AppHandle, label: &str, event: &WindowEvent) {
         if label == TOOLBAR_LABEL {
             // A renderer-initiated rebuild destroys the singleton toolbar; the
@@ -3790,7 +3833,8 @@ pub fn get_ball_settings(
     store: State<'_, crate::ball::BallStore>,
 ) -> Result<crate::ball::BallSettings, String> {
     ensure_ball_settings_caller(&window)?;
-    Ok(store.settings())
+    let settings = store.settings();
+    Ok(settings)
 }
 
 /// Applies the orb section of the settings page immediately.
@@ -3968,10 +4012,263 @@ pub fn begin_result_ready(
         .map_err(|error| error.to_string())?;
     record_completed_history(&app, &state, &session_id, &begin);
     record_request_log(&app, &state, &session_id, &begin);
+    if !matches!(begin.snapshot.status, ActionSnapshotStatus::Running) {
+        record_ask_history(&app, &state, &session_id);
+    }
     let width = state
         .windows
         .toolbar_max_width(&app, selection_toolbar_anchor(&meta.selection.payload).0);
     Ok(compose_result_ready_snapshot(meta, begin, width))
+}
+
+#[tauri::command]
+pub fn list_ask_conversations(app: AppHandle) -> Vec<crate::ask_history::AskConversationSummary> {
+    let Ok(config_dir) = app.path().app_config_dir() else {
+        return Vec::new();
+    };
+    crate::ask_history::list(&crate::ask_history::store_root(&config_dir))
+}
+
+#[tauri::command]
+pub fn delete_ask_conversation(
+    app: AppHandle,
+    state: State<'_, RuntimeState>,
+    id: String,
+) -> Result<bool, String> {
+    let config_dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|error| error.to_string())?;
+    let deleted = crate::ask_history::delete(&crate::ask_history::store_root(&config_dir), &id)?;
+    if deleted {
+        detach_deleted_history(&state, Some(id.as_str()));
+    }
+    Ok(deleted)
+}
+
+#[tauri::command]
+pub fn clear_ask_conversations(
+    app: AppHandle,
+    state: State<'_, RuntimeState>,
+) -> Result<(), String> {
+    let config_dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|error| error.to_string())?;
+    crate::ask_history::clear(&crate::ask_history::store_root(&config_dir))?;
+    // Every open conversation is now detached: closing its window must not
+    // write it back. The next accepted question starts a fresh record.
+    detach_deleted_history(&state, None);
+    Ok(())
+}
+
+/// Unbinds open sessions from a history record that no longer exists. Passing
+/// `None` detaches every session (the store was cleared). A fresh id keeps a
+/// later save from landing on the session's old implicit record.
+fn detach_deleted_history(state: &RuntimeState, deleted_id: Option<&str>) {
+    let mut sessions = state.result_sessions.lock();
+    for (session_id, meta) in sessions.iter_mut() {
+        let bound = meta.history_id.as_deref().unwrap_or(session_id.as_str());
+        if deleted_id.is_none_or(|id| id == bound) {
+            meta.history_id = Some(uuid::Uuid::new_v4().to_string());
+            meta.history_request_id = None;
+            meta.history_deleted = true;
+            meta.history_retracted = false;
+        }
+    }
+}
+
+/// The user sent a new question in a window whose conversation had been
+/// deleted: from now on it is a live conversation again and may be saved under
+/// the fresh id assigned when it was detached.
+fn mark_history_active(state: &RuntimeState, session_id: &str) {
+    if let Some(meta) = state.result_sessions.lock().get_mut(session_id) {
+        meta.history_deleted = false;
+        meta.history_retracted = false;
+    }
+}
+
+/// Switches the current Ask window to a stored conversation in place. No
+/// window is created, so there is no reveal/focus handshake to lose.
+#[tauri::command]
+pub fn load_ask_conversation(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, RuntimeState>,
+    session_id: String,
+    conversation_id: String,
+) -> Result<ResultSessionSnapshot, String> {
+    ensure_result_caller(&window, &session_id)?;
+    let config_dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|error| error.to_string())?;
+    let root = crate::ask_history::store_root(&config_dir);
+    let Some((record, turns)) = crate::ask_history::load_for_restore(&root, &conversation_id)
+    else {
+        return Err("对话不存在或已损坏".to_owned());
+    };
+    let restored = RestoredAskConversation {
+        provider_id: record.provider_id.clone(),
+        model_id: record.model_id.clone(),
+        ask_system: record.ask_system.clone(),
+        source_text: record.source_text.clone(),
+        turns,
+    };
+    let (snapshot, route) = state
+        .actions
+        .load_ask_conversation(&session_id, restored)
+        .map_err(|error| error.to_string())?;
+    let meta = {
+        let mut sessions = state.result_sessions.lock();
+        let meta = sessions
+            .get_mut(&session_id)
+            .ok_or_else(|| "结果会话已结束".to_owned())?;
+        meta.history_id = Some(record.id.clone());
+        meta.history_request_id = None;
+        meta.history_deleted = false;
+        meta.history_retracted = false;
+        meta.action_taken_over = false;
+        meta.selection = restored_ask_selection(record.source_text, WindowPoint { x: 0.0, y: 0.0 });
+        meta.clone()
+    };
+    let width = state
+        .windows
+        .toolbar_max_width(&app, selection_toolbar_anchor(&meta.selection.payload).0);
+    let ack = ResultReadyAck {
+        session_id: snapshot.session_id.clone(),
+        session_generation: snapshot.session_generation,
+        request_generation: snapshot.request_generation,
+        last_sequence: snapshot.last_sequence,
+        handshake_generation: HandshakeGeneration(0),
+    };
+    Ok(compose_result_ready_snapshot(
+        meta,
+        ActionBeginReady {
+            snapshot,
+            ack,
+            route,
+            usage: None,
+        },
+        width,
+    ))
+}
+
+/// Wraps a snapshot produced by an in-place switch (load/reset/retract) the
+/// same way the ready handshake does, including the toolbar width the renderer
+/// uses to clamp the window. No events or window are involved.
+fn compose_inplace_ask_snapshot(
+    app: &AppHandle,
+    state: &RuntimeState,
+    meta: ResultSessionMeta,
+    snapshot: crate::models::ActionSnapshot,
+    route: Option<SessionRouteIdentity>,
+) -> ResultSessionSnapshot {
+    let width = state
+        .windows
+        .toolbar_max_width(app, selection_toolbar_anchor(&meta.selection.payload).0);
+    let ack = ResultReadyAck {
+        session_id: snapshot.session_id.clone(),
+        session_generation: snapshot.session_generation,
+        request_generation: snapshot.request_generation,
+        last_sequence: snapshot.last_sequence,
+        handshake_generation: HandshakeGeneration(0),
+    };
+    compose_result_ready_snapshot(
+        meta,
+        ActionBeginReady {
+            snapshot,
+            ack,
+            route,
+            usage: None,
+        },
+        width,
+    )
+}
+
+/// Clears the current Ask window to a new conversation, anchored at the
+/// selection it was originally opened for. The window and session survive;
+/// the old conversation keeps its own history record.
+#[tauri::command]
+pub fn reset_ask_conversation(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, RuntimeState>,
+    session_id: String,
+) -> Result<ResultSessionSnapshot, String> {
+    ensure_result_caller(&window, &session_id)?;
+    let (source_text, origin_selection) = {
+        let sessions = state.result_sessions.lock();
+        let meta = sessions
+            .get(&session_id)
+            .ok_or_else(|| "结果会话已结束".to_owned())?;
+        (
+            meta.origin_selection.payload.text.clone(),
+            meta.origin_selection.clone(),
+        )
+    };
+    let (snapshot, route) = state
+        .actions
+        .reset_ask_conversation(&session_id, &source_text)
+        .map_err(|error| error.to_string())?;
+    let meta = {
+        let mut sessions = state.result_sessions.lock();
+        let meta = sessions
+            .get_mut(&session_id)
+            .ok_or_else(|| "结果会话已结束".to_owned())?;
+        meta.selection = origin_selection;
+        // Do not reuse the session id: this window may already own a record
+        // under it, and a new conversation must not overwrite that entry.
+        meta.history_id = Some(Uuid::new_v4().to_string());
+        meta.history_request_id = None;
+        meta.history_deleted = false;
+        meta.history_retracted = false;
+        meta.action_taken_over = false;
+        meta.clone()
+    };
+    Ok(compose_inplace_ask_snapshot(
+        &app, &state, meta, snapshot, route,
+    ))
+}
+
+/// The last question, handed back to the composer for editing.
+#[derive(serde::Serialize)]
+pub struct RetractedAskQuestion {
+    snapshot: ResultSessionSnapshot,
+    question: String,
+    images: Vec<crate::actions::ChatImage>,
+}
+
+/// Withdraws the last question and returns the session to the conversation
+/// before it. The renderer fills the composer with the question and its
+/// images, so it can be fixed and sent again instead of retrying blindly.
+#[tauri::command]
+pub fn retract_ask_question(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, RuntimeState>,
+    session_id: String,
+) -> Result<RetractedAskQuestion, String> {
+    ensure_result_caller(&window, &session_id)?;
+    let (snapshot, route, question) = state
+        .actions
+        .retract_ask_question(&session_id)
+        .map_err(|error| error.to_string())?;
+    let meta = {
+        let mut sessions = state.result_sessions.lock();
+        let meta = sessions
+            .get_mut(&session_id)
+            .ok_or_else(|| "结果会话已结束".to_owned())?;
+        // Closing the window now must keep the last saved conversation; the
+        // edited question is only a draft until it is sent.
+        meta.history_retracted = true;
+        meta.clone()
+    };
+    Ok(RetractedAskQuestion {
+        snapshot: compose_inplace_ask_snapshot(&app, &state, meta, snapshot, route),
+        question: question.content,
+        images: question.images,
+    })
 }
 
 /// Appends a finished answer to the local history exactly once per request.
@@ -4086,6 +4383,85 @@ fn request_log_status(status: ActionSnapshotStatus) -> Option<&'static str> {
         ActionSnapshotStatus::Error => Some("failed"),
         ActionSnapshotStatus::Cancelled => Some("cancelled"),
         ActionSnapshotStatus::Running => None,
+    }
+}
+
+/// Persists the current Ask turns locally. The whole conversation is rewritten
+/// from native messages each time, so restored windows update the original
+/// record instead of appending duplicates. No-op for non-Ask sessions.
+fn record_ask_history(app: &AppHandle, state: &RuntimeState, session_id: &str) {
+    let (history_id, deleted, retracted) = {
+        let sessions = state.result_sessions.lock();
+        match sessions.get(session_id) {
+            Some(meta) => (
+                meta.history_id
+                    .clone()
+                    .unwrap_or_else(|| session_id.to_owned()),
+                meta.history_deleted,
+                meta.history_retracted,
+            ),
+            None => {
+                return;
+            }
+        }
+    };
+    // The conversation shown in this window was deleted from the store, or
+    // its last question was withdrawn for editing. A close must not turn
+    // either transient state into a save; only a new accepted question
+    // restores normal saving.
+    if deleted || retracted {
+        return;
+    }
+    let Some(snapshot) = state.actions.ask_conversation_snapshot(session_id) else {
+        return;
+    };
+    let Ok(config_dir) = app.path().app_config_dir() else {
+        return;
+    };
+    let mut turns = Vec::new();
+    let mut turn_images: Vec<Vec<crate::actions::ChatImage>> = Vec::new();
+    for message in &snapshot.messages {
+        match message.role {
+            ChatRole::System => continue,
+            ChatRole::User => {
+                turns.push(crate::ask_history::StoredAskTurn {
+                    role: "user".to_owned(),
+                    content: message.content.clone(),
+                    images: Vec::new(),
+                });
+                turn_images.push(message.images.clone());
+            }
+            ChatRole::Assistant => {
+                turns.push(crate::ask_history::StoredAskTurn {
+                    role: "assistant".to_owned(),
+                    content: message.content.clone(),
+                    images: Vec::new(),
+                });
+                turn_images.push(Vec::new());
+            }
+        }
+    }
+    if turns.is_empty() {
+        return;
+    }
+    let record = crate::ask_history::AskConversation {
+        id: history_id,
+        title: String::new(),
+        created_at: String::new(),
+        updated_at: String::new(),
+        provider_id: snapshot.provider_id,
+        model_id: snapshot.model_id,
+        action_id: snapshot.action_id,
+        ask_system: snapshot.ask_system,
+        source_text: snapshot.source_text,
+        turns,
+    };
+    if let Err(error) = crate::ask_history::save(
+        &crate::ask_history::store_root(&config_dir),
+        record,
+        &turn_images,
+    ) {
+        eprintln!("[ask-history] stage=save error={error}");
     }
 }
 
@@ -4564,10 +4940,13 @@ pub fn retry_action(
         provider_id,
         model_id,
     ) {
-        Ok(request_id) => Ok(RunActionResult::accepted(
-            Some(session_id),
-            Some(request_id),
-        )),
+        Ok(request_id) => {
+            mark_history_active(&state, &session_id);
+            Ok(RunActionResult::accepted(
+                Some(session_id),
+                Some(request_id),
+            ))
+        }
         Err(error) => follow_up_error_result(error),
     }
 }
@@ -4591,10 +4970,13 @@ pub fn continue_action(
         &question,
         images.unwrap_or_default(),
     ) {
-        Ok(request_id) => Ok(RunActionResult::accepted(
-            Some(session_id),
-            Some(request_id),
-        )),
+        Ok(request_id) => {
+            mark_history_active(&state, &session_id);
+            Ok(RunActionResult::accepted(
+                Some(session_id),
+                Some(request_id),
+            ))
+        }
         Err(error) => follow_up_error_result(error),
     }
 }
@@ -5447,43 +5829,48 @@ mod tests {
     }
 
     fn result_meta() -> ResultSessionMeta {
-        ResultSessionMeta {
-            selection: CurrentSelection {
-                id: "selection-1".to_owned(),
-                payload: SelectionPayload {
-                    text: "selected".to_owned(),
-                    source_app: SourceApplication {
-                        bundle_id: "com.test.app".to_owned(),
-                        name: "Test".to_owned(),
-                    },
-                    bounds: None,
-                    start_top: None,
-                    start_bottom: None,
-                    end_top: None,
-                    end_bottom: None,
-                    mouse: SelectionMouse {
-                        start: None,
-                        end: None,
-                        current: SelectionPoint { x: 10.0, y: 20.0 },
-                    },
-                    direction: SelectionDirection::Unknown,
-                    is_fullscreen: false,
-                    method: SelectionMethod::Accessibility,
-                    trigger: SelectionTrigger::Manual,
-                    timestamp_ms: 0,
-                    sequence: 0,
-                    windows_selection_evidence: None,
-                    source_window: None,
+        let selection = CurrentSelection {
+            id: "selection-1".to_owned(),
+            payload: SelectionPayload {
+                text: "selected".to_owned(),
+                source_app: SourceApplication {
+                    bundle_id: "com.test.app".to_owned(),
+                    name: "Test".to_owned(),
                 },
-                source_result_session_id: Some("s".to_owned()),
-                host_clear_generation: 5,
+                bounds: None,
+                start_top: None,
+                start_bottom: None,
+                end_top: None,
+                end_bottom: None,
+                mouse: SelectionMouse {
+                    start: None,
+                    end: None,
+                    current: SelectionPoint { x: 10.0, y: 20.0 },
+                },
+                direction: SelectionDirection::Unknown,
+                is_fullscreen: false,
+                method: SelectionMethod::Accessibility,
+                trigger: SelectionTrigger::Manual,
+                timestamp_ms: 0,
+                sequence: 0,
+                windows_selection_evidence: None,
+                source_window: None,
             },
+            source_result_session_id: Some("s".to_owned()),
+            host_clear_generation: 5,
+        };
+        ResultSessionMeta {
+            origin_selection: selection.clone(),
+            selection,
             action_id: "translate".to_owned(),
             pinned: false,
             dismiss_mode: crate::windows::DismissMode::Manual,
             action_taken_over: false,
             history_request_id: None,
             request_log_id: None,
+            history_id: None,
+            history_deleted: false,
+            history_retracted: false,
         }
     }
 
