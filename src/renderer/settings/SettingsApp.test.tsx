@@ -229,12 +229,19 @@ describe('SettingsApp provider deletion', () => {
     installDefaultBridge({ updateSettings })
     render(<SettingsApp />)
 
-    await goToSettingsSection('图示')
+    await goToSettingsSection('工具栏动作')
+    fireEvent.click(await screen.findByRole('button', { name: '编辑图示规则' }))
     const textarea = await screen.findByRole('textbox', { name: '图示规则' })
+    expect(screen.getByRole('button', { name: '图示规则' })).toHaveAttribute('aria-current', 'page')
     expect(textarea).toHaveValue(DEFAULT_DIAGRAM_PROMPT)
+
+    expect(screen.getByText('已启用')).toBeInTheDocument()
 
     fireEvent.change(textarea, { target: { value: '只画时序图' } })
     expect(textarea).toHaveValue('只画时序图')
+    fireEvent.click(screen.getByRole('button', { name: '清空' }))
+    expect(textarea).toHaveValue('')
+    expect(screen.getByText('已关闭')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '恢复默认' }))
     expect(textarea).toHaveValue(DEFAULT_DIAGRAM_PROMPT)
 

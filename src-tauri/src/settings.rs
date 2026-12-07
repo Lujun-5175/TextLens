@@ -3175,6 +3175,45 @@ mod tests {
     }
 
     #[test]
+    fn upgrades_only_the_untouched_one_line_diagram_prompt() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let repository =
+            SettingsRepository::with_secret_store(&path, Arc::new(MemorySecrets::default()))
+                .unwrap();
+        drop(repository);
+
+        let mut payload: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        payload["diagramPrompt"] = crate::models::LEGACY_DIAGRAM_PROMPT.into();
+        fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
+
+        let reopened =
+            SettingsRepository::with_secret_store(&path, Arc::new(MemorySecrets::default()))
+                .unwrap();
+        assert_eq!(
+            reopened.get_settings().diagram_prompt,
+            crate::models::DEFAULT_DIAGRAM_PROMPT
+        );
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            persisted["diagramPrompt"],
+            crate::models::DEFAULT_DIAGRAM_PROMPT
+        );
+        drop(reopened);
+
+        let mut payload: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        payload["diagramPrompt"] = "自定义规则".into();
+        fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
+        let reopened =
+            SettingsRepository::with_secret_store(&path, Arc::new(MemorySecrets::default()))
+                .unwrap();
+        assert_eq!(reopened.get_settings().diagram_prompt, "自定义规则");
+    }
+
+    #[test]
     fn search_engine_preference_migrates_from_v9_global_to_action() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("settings.json");

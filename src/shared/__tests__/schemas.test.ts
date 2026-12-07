@@ -11,6 +11,7 @@ import {
   DEFAULT_APP_SETTINGS,
   DEFAULT_DIAGRAM_PROMPT,
   DEFAULT_PROVIDER_ID,
+  LEGACY_DIAGRAM_PROMPT,
   DEFAULT_SELECTION_CAPTURE_SETTINGS,
   DEFAULT_PUBLIC_SETTINGS,
   MAX_ENABLED_ACTIONS,
@@ -478,6 +479,20 @@ describe('settings schemas and defaults', () => {
 
     const { diagramPrompt: _missingPublic, ...legacyPublic } = DEFAULT_PUBLIC_SETTINGS
     expect(migratePublicSettings(legacyPublic).diagramPrompt).toBe(DEFAULT_DIAGRAM_PROMPT)
+  })
+
+  it('upgrades only the untouched one-line diagram prompt', () => {
+    const oneLine = migrateAppSettings({
+      ...DEFAULT_APP_SETTINGS,
+      diagramPrompt: LEGACY_DIAGRAM_PROMPT
+    })
+    expect(oneLine.diagramPrompt).toBe(DEFAULT_DIAGRAM_PROMPT)
+
+    const edited = migrateAppSettings({
+      ...DEFAULT_APP_SETTINGS,
+      diagramPrompt: `${LEGACY_DIAGRAM_PROMPT} 加一句`
+    })
+    expect(edited.diagramPrompt).toBe(`${LEGACY_DIAGRAM_PROMPT} 加一句`)
   })
 
   it('preserves v2 providers, models and actions during migration', () => {

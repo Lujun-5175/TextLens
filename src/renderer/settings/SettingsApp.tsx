@@ -33,6 +33,7 @@ import {
   ChevronDown,
   CircleAlert,
   Copy,
+  Eraser,
   Eye,
   EyeOff,
   GripVertical,
@@ -170,7 +171,7 @@ const SETTINGS_SECTIONS: ReadonlyArray<{
   },
   {
     id: 'diagram',
-    label: '图示',
+    label: '图示规则',
     blurb: '控制「解释」和「问AI」是否自动插入 SVG 图示，以及绘图的规范；留空即关闭。'
   },
   {
@@ -923,6 +924,8 @@ export function SettingsApp(): JSX.Element {
     () => sortAndNumberActions(draft?.actions ?? []).filter((action) => !action.enabled),
     [draft?.actions]
   )
+  const diagramPromptEnabled = (draft?.diagramPrompt.trim().length ?? 0) > 0
+  const diagramPromptIsDefault = draft?.diagramPrompt === DEFAULT_DIAGRAM_PROMPT
   const applySavedSettings = (saved: PublicSettings, revision: number): void => {
     const normalized = normalizePublicSettings(saved)
     const newerDraft = draftRevisionRef.current !== revision
@@ -2131,6 +2134,21 @@ export function SettingsApp(): JSX.Element {
             </div>
           )}
         </DndContext>
+        <div className="settings-card diagram-entry-card">
+          <div>
+            <span className="field__label">图示规则</span>
+            <p className="field__hint">
+              控制「解释」和「问AI」是否自动插入 SVG；当前{draft.diagramPrompt.trim() ? '已启用' : '已关闭'}。
+            </p>
+          </div>
+          <button
+            className="button button--ghost"
+            type="button"
+            onClick={() => setActiveSection('diagram')}
+          >
+            <Pencil size={14} />编辑图示规则
+          </button>
+        </div>
       </section>
           )}
 
@@ -2143,44 +2161,64 @@ export function SettingsApp(): JSX.Element {
           </div>
           <span className="settings-tip__label">保存后生效</span>
         </div>
-        <div className="settings-card">
-          <label className="field field--wide">
-            <span className="field__label">图示规则</span>
-            <textarea
-              className="control diagram-prompt-input"
-              aria-label="图示规则"
-              data-field-error="diagramPrompt"
-              value={draft.diagramPrompt}
-              rows={10}
-              maxLength={DIAGRAM_PROMPT_LIMIT}
-              spellCheck={false}
-              onChange={(event) => changeDraft((current) => ({
-                ...current,
-                diagramPrompt: event.target.value
-              }))}
-            />
-            <span className="field__hint">
-              追加到「解释」和「问AI」的请求；清空后不再提示模型画图。恢复默认只改草稿，保存后生效。
+        <div className="settings-card diagram-prompt-card">
+          <div className="diagram-prompt-head">
+            <div>
+              <label className="diagram-prompt-title" htmlFor="diagram-prompt">图示规则</label>
+              <p className="diagram-prompt-subtitle">
+                追加到「解释」和「问AI」的请求；留空即关闭。规则越具体，图形越稳定。
+              </p>
+            </div>
+            <span className={`diagram-status ${diagramPromptEnabled ? 'is-on' : 'is-off'}`}>
+              {diagramPromptEnabled ? '已启用' : '已关闭'}
             </span>
-            {fieldError?.field === 'diagramPrompt' && (
-              <span className="field-error" role="alert">{fieldError.message}</span>
-            )}
-          </label>
+          </div>
+          <textarea
+            id="diagram-prompt"
+            className="control diagram-prompt-input"
+            aria-label="图示规则"
+            data-field-error="diagramPrompt"
+            value={draft.diagramPrompt}
+            rows={16}
+            maxLength={DIAGRAM_PROMPT_LIMIT}
+            spellCheck={false}
+            onChange={(event) => changeDraft((current) => ({
+              ...current,
+              diagramPrompt: event.target.value
+            }))}
+          />
+          {fieldError?.field === 'diagramPrompt' && (
+            <span className="field-error" role="alert">{fieldError.message}</span>
+          )}
           <div className="diagram-prompt-footer">
-            <button
-              className="button button--ghost"
-              type="button"
-              onClick={() => changeDraft((current) => ({
-                ...current,
-                diagramPrompt: DEFAULT_DIAGRAM_PROMPT
-              }))}
-              disabled={draft.diagramPrompt === DEFAULT_DIAGRAM_PROMPT}
-            >
-              <RotateCcw size={14} />恢复默认
-            </button>
-            <span className="field__hint">
-              {draft.diagramPrompt.length} / {DIAGRAM_PROMPT_LIMIT}
-            </span>
+            <span className="field__hint">修改只改草稿，保存后生效。</span>
+            <div className="diagram-prompt-actions">
+              <span className="field__hint">
+                {draft.diagramPrompt.length} / {DIAGRAM_PROMPT_LIMIT}
+              </span>
+              <button
+                className="button button--ghost"
+                type="button"
+                onClick={() => changeDraft((current) => ({
+                  ...current,
+                  diagramPrompt: ''
+                }))}
+                disabled={!diagramPromptEnabled}
+              >
+                <Eraser size={14} />清空
+              </button>
+              <button
+                className="button button--ghost"
+                type="button"
+                onClick={() => changeDraft((current) => ({
+                  ...current,
+                  diagramPrompt: DEFAULT_DIAGRAM_PROMPT
+                }))}
+                disabled={diagramPromptIsDefault}
+              >
+                <RotateCcw size={14} />恢复默认
+              </button>
+            </div>
           </div>
         </div>
       </section>
