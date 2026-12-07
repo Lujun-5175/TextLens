@@ -232,6 +232,28 @@ describe('SafeMarkdown', () => {
     expect(figures[1]).toHaveTextContent('图二')
   })
 
+  it('themes neutral svg labels with currentColor', () => {
+    const { container } = render(
+      <SafeMarkdown
+        content={
+          '```svg\n' +
+          '<svg viewBox="0 0 100 100" color="#5b6472"><title>主题</title>' +
+          '<text fill="#4b5563">深灰标签</text><text fill="currentColor">当前色标签</text>' +
+          '</svg>\n' +
+          '```'
+        }
+        onOpenExternal={() => undefined}
+      />
+    )
+
+    const svg = container.querySelector('.markdown-svg svg')
+    expect(svg).not.toBeNull()
+    expect(svg?.hasAttribute('color')).toBe(false)
+    const texts = svg?.querySelectorAll('text') ?? []
+    expect(texts[0]?.getAttribute('fill')).toBe('currentColor')
+    expect(texts[1]?.getAttribute('fill')).toBe('currentColor')
+  })
+
   it('leaves an incomplete svg fence as a code block', () => {
     const { container } = render(
       <SafeMarkdown

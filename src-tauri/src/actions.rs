@@ -4292,6 +4292,7 @@ mod tests {
         assert!(built.system.contains("currentColor"));
         assert!(built.system.contains("viewBox"));
         assert!(built.system.contains("fill-opacity"));
+        assert!(built.system.contains("不要设置 color 属性"));
         assert!(built.system.contains("最多一个"));
         assert!(built.system.contains("先定语义关系"));
         assert!(built.system.contains("禁止跨层直连"));

@@ -1124,6 +1124,9 @@ body,
   width: 100%;
   height: auto;
   max-width: 100%;
+  /* The sanitizer drops a model-authored `color` attribute; this keeps
+     currentColor on the app's theme text even if one survives. */
+  color: var(--text);
   font-family: inherit;
 }
 

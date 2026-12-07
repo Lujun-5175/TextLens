@@ -82,6 +82,65 @@ describe('renderSvgBlock', () => {
     expect(result?.html).toMatch(/stroke="url\(#svg-[^"]+-fade\)"/)
   })
 
+  it('drops color attributes so currentColor follows the app theme', () => {
+    const result = renderSvgBlock(
+      svg('<text fill="currentColor">标签</text>', 'viewBox="0 0 100 100" color="#5b6472"')
+    )
+    expect(result).not.toBeNull()
+    const doc = new DOMParser().parseFromString(result!.html, 'image/svg+xml')
+    expect(doc.documentElement.hasAttribute('color')).toBe(false)
+    expect(doc.querySelector('text')?.getAttribute('fill')).toBe('currentColor')
+  })
+
+  it('maps hardcoded neutral gray labels and markers to currentColor', () => {
+    const result = renderSvgBlock(
+      '<svg viewBox="0 0 100 100">' +
+        '<text fill="#4b5563">深灰</text>' +
+        '<text fill="#9ca3af">浅灰</text>' +
+        '<text fill="#4f8ef7">蓝色</text>' +
+        '<circle cx="10" cy="10" r="4" fill="#4b5563"/>' +
+        '<circle cx="50" cy="50" r="40" fill="#4b5563"/>' +
+        '<rect width="10" height="10" fill="#4b5563"/>' +
+        '</svg>'
+    )
+    expect(result).not.toBeNull()
+    const doc = new DOMParser().parseFromString(result!.html, 'image/svg+xml')
+    const texts = doc.querySelectorAll('text')
+    expect(texts[0]?.getAttribute('fill')).toBe('currentColor')
+    expect(texts[1]?.getAttribute('fill')).toBe('currentColor')
+    expect(texts[2]?.getAttribute('fill')).toBe('#4f8ef7')
+    const circles = doc.querySelectorAll('circle')
+    expect(circles[0]?.getAttribute('fill')).toBe('currentColor')
+    expect(circles[1]?.getAttribute('fill')).toBe('#4b5563')
+    expect(doc.querySelector('rect')?.getAttribute('fill')).toBe('#4b5563')
+  })
+
+  it('themes a neutral gray arrowhead inside a marker', () => {
+    const result = renderSvgBlock(
+      '<svg viewBox="0 0 100 100">' +
+        '<defs><marker id="arrow"><path d="M0 0L10 5L0 10Z" fill="#5b6472"/></marker></defs>' +
+        '<path d="M10 50L90 50" stroke="currentColor" marker-end="url(#arrow)"/>' +
+        '</svg>'
+    )
+    expect(result).not.toBeNull()
+    const doc = new DOMParser().parseFromString(result!.html, 'image/svg+xml')
+    expect(doc.querySelector('marker path')?.getAttribute('fill')).toBe('currentColor')
+  })
+
+  it('adapts text inside a neutral gray group but not an accent group', () => {
+    const result = renderSvgBlock(
+      '<svg viewBox="0 0 100 100">' +
+        '<g fill="#5b6472"><text>继承灰</text></g>' +
+        '<g fill="#4f9e6a"><text>继承绿</text></g>' +
+        '</svg>'
+    )
+    expect(result).not.toBeNull()
+    const doc = new DOMParser().parseFromString(result!.html, 'image/svg+xml')
+    const texts = doc.querySelectorAll('text')
+    expect(texts[0]?.getAttribute('fill')).toBe('currentColor')
+    expect(texts[1]?.getAttribute('fill')).toBeNull()
+  })
+
   it('strips external url() references even when the element is allowed', () => {
     const result = renderSvgBlock(
       svg('<path d="M0 0L10 10" fill="url(https://evil.example/p.svg#x)"/>')

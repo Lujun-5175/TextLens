@@ -70,7 +70,10 @@ const SANITIZE_CONFIG = {
   ],
   // Inline SVG lives inside the app document: a style attribute could move or
   // hide app chrome, so diagrams must use presentation attributes only.
-  FORBID_ATTR: ['style', 'src', 'srcset']
+  // `color` is dropped everywhere: models use it to hard-code a "muted" gray,
+  // which overrides the app's text color for every currentColor descendant and
+  // becomes unreadable on the dark theme.
+  FORBID_ATTR: ['style', 'src', 'srcset', 'color']
 }
 
 /**
@@ -106,6 +109,7 @@ export function renderSvgBlock(source: string): RenderedSvgBlock | null {
   if (!root.namespaceURI) root.setAttribute('xmlns', SVG_NAMESPACE)
 
   prefixSvgIds(root)
+  adaptNeutralTextFills(root)
   const title = textOfFirst(root, 'title').slice(0, 200)
   const description = textOfFirst(root, 'desc').slice(0, 300)
 
@@ -133,6 +137,94 @@ export function renderSvgBlock(source: string): RenderedSvgBlock | null {
 function textOfFirst(root: Element, tag: string): string {
   const node = root.querySelector(tag)
   return (node?.textContent ?? '').replace(/\s+/g, ' ').trim()
+}
+
+const NEUTRAL_TEXT_CHANNEL_SPREAD = 40
+const NEAR_WHITE_CUTOFF = 230
+const SMALL_MARKER_RADIUS = 8
+
+/**
+ * Models often use #4b5563 or #5b6472 as a "muted" label color. That reads
+ * fine on a white page and is nearly invisible on the dark theme. Neutral
+ * gray text — and small gray equilibrium markers — should follow the theme's
+ * text color. Accent-colored labels and authored shapes stay untouched.
+ */
+function adaptNeutralTextFills(root: Element): void {
+  for (const element of [root, ...Array.from(root.querySelectorAll('*'))]) {
+    const name = element.localName.toLowerCase()
+    const isText = name === 'text' || name === 'tspan'
+    const isSmallMarker = name === 'circle' && isSmallMarkerCircle(element)
+    const isMarkerShape =
+      (name === 'path' || name === 'polygon' || name === 'polyline' || name === 'circle') &&
+      element.closest('marker') !== null
+    if (!isText && !isSmallMarker && !isMarkerShape) continue
+    const fill = effectiveFill(element)
+    if (fill && isNeutralGray(fill)) {
+      element.setAttribute('fill', 'currentColor')
+    }
+  }
+}
+
+/** Text can inherit a group's fill; check the nearest authored fill too. */
+function effectiveFill(element: Element): string | null {
+  let current: Element | null = element
+  while (current) {
+    const fill = current.getAttribute('fill')
+    if (fill) return fill
+    current = current.parentElement
+  }
+  return null
+}
+
+function isSmallMarkerCircle(element: Element): boolean {
+  const radius = Number.parseFloat(element.getAttribute('r') ?? '')
+  return Number.isFinite(radius) && radius > 0 && radius <= SMALL_MARKER_RADIUS
+}
+
+/**
+ * A neutral gray is any color whose RGB channels sit close together and that
+ * is not near-white. Near-white is excluded so a deliberate white label on a
+ * dark filled box keeps its intent; dark grays such as #4b5563, #5b6472,
+ * #666 and slate-500 all match.
+ */
+function isNeutralGray(value: string): boolean {
+  const rgb = parseColor(value)
+  if (!rgb) return false
+  const max = Math.max(...rgb)
+  const min = Math.min(...rgb)
+  return max - min <= NEUTRAL_TEXT_CHANNEL_SPREAD && max <= NEAR_WHITE_CUTOFF
+}
+
+function parseColor(value: string): [number, number, number] | null {
+  const color = value.trim().toLowerCase()
+  if (color === 'black') return [0, 0, 0]
+  if (color === 'gray' || color === 'grey') return [128, 128, 128]
+  if (color === 'dimgray' || color === 'dimgrey') return [105, 105, 105]
+  if (color === 'slategray' || color === 'slategrey') return [112, 128, 144]
+  if (color.startsWith('#')) {
+    const hex = color.slice(1)
+    if (/^[0-9a-f]{3}$/.test(hex)) {
+      return [
+        Number.parseInt(`${hex[0]}${hex[0]}`, 16),
+        Number.parseInt(`${hex[1]}${hex[1]}`, 16),
+        Number.parseInt(`${hex[2]}${hex[2]}`, 16)
+      ]
+    }
+    if (/^[0-9a-f]{6}$/.test(hex)) {
+      return [
+        Number.parseInt(hex.slice(0, 2), 16),
+        Number.parseInt(hex.slice(2, 4), 16),
+        Number.parseInt(hex.slice(4, 6), 16)
+      ]
+    }
+    return null
+  }
+  const rgb = /^rgba?\(\s*(\d{1,3})\D+(\d{1,3})\D+(\d{1,3})/.exec(color)
+  if (!rgb) return null
+  const channels = [rgb[1], rgb[2], rgb[3]].map((channel) => Number(channel))
+  return channels.every((channel) => channel >= 0 && channel <= 255)
+    ? (channels as [number, number, number])
+    : null
 }
 
 /**
