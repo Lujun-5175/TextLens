@@ -530,6 +530,15 @@ export function installTauriBridge(): void {
     async clearAskConversations(): Promise<void> {
       await invoke(TAURI_COMMANDS.clearAskConversations)
     },
+    async exportAskConversation(id: string): Promise<string> {
+      return await invoke<string>(TAURI_COMMANDS.exportAskConversation, { id })
+    },
+    async exportAskConversations(): Promise<string> {
+      return await invoke<string>(TAURI_COMMANDS.exportAskConversations)
+    },
+    async openAskArchive(): Promise<void> {
+      await invoke(TAURI_COMMANDS.openAskArchive)
+    },
     async loadAskConversation(
       sessionId: string,
       conversationId: string

@@ -949,8 +949,11 @@ function ResultSessionApp({
       latest.transcript ?? turns, latest.content, latest.status === 'streaming',
       latest.requestId, latest.contentScalarCount
     )
-    const content = isAsk && completeTurns.length > 0
-      ? transcriptToPlainText(completeTurns)
+    // The icon sits under the answer: copy that answer, not the whole thread.
+    const content = isAsk
+      ? [...completeTurns].reverse().find(
+          (turn) => turn.role === 'assistant' && turn.content.trim().length > 0
+        )?.content ?? latest.content
       : latest.content
     if (!content) return
     setCommandMessage('')
@@ -1092,6 +1095,27 @@ function ResultSessionApp({
     const snapshot = await window.textLens.resetAskConversation(sessionId)
     adoptConversationSnapshot(snapshot, [])
   }, [adoptConversationSnapshot, conversationSwitchBlocked, sessionId])
+
+  const exportStoredConversation = useCallback(async (conversationId: string): Promise<string> => {
+    if (!window.textLens.exportAskConversation) {
+      throw new Error('当前版本不支持导出')
+    }
+    return await window.textLens.exportAskConversation(conversationId)
+  }, [])
+
+  const exportAllStoredConversations = useCallback(async (): Promise<string> => {
+    if (!window.textLens.exportAskConversations) {
+      throw new Error('当前版本不支持导出')
+    }
+    return await window.textLens.exportAskConversations()
+  }, [])
+
+  const openStoredConversationArchive = useCallback(async (): Promise<void> => {
+    if (!window.textLens.openAskArchive) {
+      throw new Error('当前版本不支持打开归档')
+    }
+    await window.textLens.openAskArchive()
+  }, [])
 
   // Withdrawing the last question works for a finished answer too: the
   // native side drops the last user/assistant pair (or the unanswered failed
@@ -1899,6 +1923,9 @@ function ResultSessionApp({
               <AskHistoryMenu
                 onOpenConversation={loadStoredConversation}
                 onNewConversation={startNewConversation}
+                onExportConversation={exportStoredConversation}
+                onExportAll={exportAllStoredConversations}
+                onOpenArchive={openStoredConversationArchive}
               />
             )}
           </div>
@@ -2080,15 +2107,18 @@ function ResultSessionApp({
                   </div>
                 )
               })}
-              {isAsk && !requestInFlight && (hasContent || hasTurns) && (
-                // Copy lives under the answer as a small icon, like a chat
-                // client; the footer no longer keeps a copy button in Ask.
+              {isAsk && !requestInFlight &&
+                (hasContent || turns.some((turn) => (
+                  turn.role === 'assistant' && turn.content.trim().length > 0
+                ))) && (
+                // Copy sits under the answer as a small icon, like a chat
+                // client; it copies that answer, not the whole conversation.
                 <div className="result-turn__actions result-turn__actions--assistant">
                   <button
                     className="result-turn__edit"
                     type="button"
                     aria-label="复制"
-                    title="复制整个对话"
+                    title="复制这条回答"
                     onClick={() => void copy()}
                   >
                     {copyComplete ? (

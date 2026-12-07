@@ -187,6 +187,12 @@ export interface WindowTextLensApi {
   deleteAskConversation?(id: string): Promise<boolean>
   /** Result window only: delete every stored Ask conversation and its images. */
   clearAskConversations?(): Promise<void>
+  /** Result window only: export one conversation; returns the written folder. */
+  exportAskConversation?(id: string): Promise<string>
+  /** Result window only: export every conversation; returns the written folder. */
+  exportAskConversations?(): Promise<string>
+  /** Result window only: open the folder of conversations evicted by the cap. */
+  openAskArchive?(): Promise<void>
   /** Result window only: switch the current window to a stored conversation. */
   loadAskConversation?(sessionId: string, conversationId: string): Promise<ResultSessionSnapshot>
   /** Result window only: clear this window back to a fresh conversation. */

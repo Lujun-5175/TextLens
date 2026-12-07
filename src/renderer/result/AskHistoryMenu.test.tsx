@@ -6,6 +6,9 @@ import { AskHistoryMenu } from './AskHistoryMenu'
 const listAskConversations = vi.fn()
 const openConversation = vi.fn()
 const newConversation = vi.fn()
+const exportConversation = vi.fn()
+const exportAll = vi.fn()
+const openArchive = vi.fn()
 const deleteAskConversation = vi.fn()
 const clearAskConversations = vi.fn()
 
@@ -30,6 +33,9 @@ beforeEach(() => {
   ])
   openConversation.mockResolvedValue(undefined)
   newConversation.mockResolvedValue(undefined)
+  exportConversation.mockResolvedValue('C:/Downloads/single')
+  exportAll.mockResolvedValue('C:/Downloads/all')
+  openArchive.mockResolvedValue(undefined)
   deleteAskConversation.mockResolvedValue(true)
   clearAskConversations.mockResolvedValue(undefined)
   window.textLens = {
@@ -43,9 +49,21 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 
+function renderMenu() {
+  return render(
+    <AskHistoryMenu
+      onOpenConversation={openConversation}
+      onNewConversation={newConversation}
+      onExportConversation={exportConversation}
+      onExportAll={exportAll}
+      onOpenArchive={openArchive}
+    />
+  )
+}
+
 describe('AskHistoryMenu', () => {
   it('lists stored conversations and opens one', async () => {
-    render(<AskHistoryMenu onOpenConversation={openConversation} onNewConversation={newConversation} />)
+    renderMenu()
     fireEvent.click(screen.getByRole('button', { name: '历史对话' }))
 
     expect(await screen.findByText('第一问')).toBeInTheDocument()
@@ -59,12 +77,7 @@ describe('AskHistoryMenu', () => {
   })
 
   it('starts a new conversation in the same window', async () => {
-    render(
-      <AskHistoryMenu
-        onOpenConversation={openConversation}
-        onNewConversation={newConversation}
-      />
-    )
+    renderMenu()
     fireEvent.click(screen.getByRole('button', { name: '历史对话' }))
     await screen.findByText('第一问')
 
@@ -75,21 +88,43 @@ describe('AskHistoryMenu', () => {
 
   it('offers a new conversation even when the history is empty', async () => {
     listAskConversations.mockResolvedValueOnce([])
-    render(
-      <AskHistoryMenu
-        onOpenConversation={openConversation}
-        onNewConversation={newConversation}
-      />
-    )
+    renderMenu()
     fireEvent.click(screen.getByRole('button', { name: '历史对话' }))
     expect(await screen.findByText('还没有历史对话')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '导出全部' })).toBeDisabled()
 
     fireEvent.click(screen.getByRole('button', { name: '新对话' }))
     await waitFor(() => expect(newConversation).toHaveBeenCalledOnce())
   })
 
+  it('exports one conversation as markdown without opening it', async () => {
+    renderMenu()
+    fireEvent.click(screen.getByRole('button', { name: '历史对话' }))
+    await screen.findByText('第一问')
+
+    fireEvent.click(screen.getByRole('button', { name: '导出 第一问' }))
+    await waitFor(() => {
+      expect(exportConversation).toHaveBeenCalledWith('conversation-1')
+    })
+    expect(openConversation).not.toHaveBeenCalled()
+    expect(await screen.findByText(/已导出到下载目录/)).toBeInTheDocument()
+  })
+
+  it('exports everything and opens the eviction archive', async () => {
+    renderMenu()
+    fireEvent.click(screen.getByRole('button', { name: '历史对话' }))
+    await screen.findByText('第一问')
+
+    fireEvent.click(screen.getByRole('button', { name: '导出全部' }))
+    await waitFor(() => expect(exportAll).toHaveBeenCalledOnce())
+    expect(await screen.findByText(/已导出到下载目录/)).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '归档' }))
+    await waitFor(() => expect(openArchive).toHaveBeenCalledOnce())
+  })
+
   it('deletes one conversation without opening it', async () => {
-    render(<AskHistoryMenu onOpenConversation={openConversation} onNewConversation={newConversation} />)
+    renderMenu()
     fireEvent.click(screen.getByRole('button', { name: '历史对话' }))
     await screen.findByText('第一问')
 
@@ -104,7 +139,7 @@ describe('AskHistoryMenu', () => {
   })
 
   it('requires a second click to clear every conversation', async () => {
-    render(<AskHistoryMenu onOpenConversation={openConversation} onNewConversation={newConversation} />)
+    renderMenu()
     fireEvent.click(screen.getByRole('button', { name: '历史对话' }))
     await screen.findByText('第一问')
 
@@ -116,7 +151,7 @@ describe('AskHistoryMenu', () => {
   })
 
   it('closes on Escape', async () => {
-    render(<AskHistoryMenu onOpenConversation={openConversation} onNewConversation={newConversation} />)
+    renderMenu()
     fireEvent.click(screen.getByRole('button', { name: '历史对话' }))
     await screen.findByText('第一问')
     fireEvent.keyDown(window, { key: 'Escape' })

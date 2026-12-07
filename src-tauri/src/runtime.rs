@@ -1,7 +1,9 @@
 use std::{
     collections::{HashMap, HashSet},
+    fs,
     net::IpAddr,
     panic::{catch_unwind, AssertUnwindSafe},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver, RecvTimeoutError},
@@ -4060,6 +4062,75 @@ pub fn clear_ask_conversations(
     // write it back. The next accepted question starts a fresh record.
     detach_deleted_history(&state, None);
     Ok(())
+}
+
+/// Exports one stored conversation as Markdown plus its images. Returns the
+/// folder written under Downloads/TextLens-ask-export.
+#[tauri::command]
+pub fn export_ask_conversation(app: AppHandle, id: String) -> Result<String, String> {
+    let config_dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|error| error.to_string())?;
+    let root = crate::ask_history::store_root(&config_dir);
+    let destination = crate::ask_history::unique_export_root(&ask_export_base(&app))?;
+    let path = crate::ask_history::export_conversation(&root, &id, &destination)?;
+    Ok(path.display().to_string())
+}
+
+/// Exports every live conversation, one folder each with an index.
+#[tauri::command]
+pub fn export_ask_conversations(app: AppHandle) -> Result<String, String> {
+    let config_dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|error| error.to_string())?;
+    let root = crate::ask_history::store_root(&config_dir);
+    let destination = crate::ask_history::unique_export_root(&ask_export_base(&app))?;
+    let (path, count) = crate::ask_history::export_all(&root, &destination)?;
+    if count == 0 {
+        let _ = fs::remove_dir_all(&destination);
+        return Err("没有可导出的对话".to_owned());
+    }
+    Ok(path.display().to_string())
+}
+
+/// Opens the archive that holds conversations evicted by the history limit.
+#[tauri::command]
+pub fn open_ask_archive(app: AppHandle) -> Result<(), String> {
+    let config_dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|error| error.to_string())?;
+    let archive = crate::ask_history::archive_root(&config_dir);
+    fs::create_dir_all(&archive).map_err(|error| format!("无法创建对话归档目录：{error}"))?;
+    open_folder(&archive)
+}
+
+fn ask_export_base(app: &AppHandle) -> PathBuf {
+    app.path()
+        .download_dir()
+        .map(|dir| dir.join("TextLens-ask-export"))
+        .unwrap_or_else(|_| {
+            app.path()
+                .app_config_dir()
+                .map(|dir| dir.join("exports"))
+                .unwrap_or_else(|_| PathBuf::from("exports"))
+        })
+}
+
+fn open_folder(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let program = "explorer";
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let program = "xdg-open";
+    std::process::Command::new(program)
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("无法打开目录：{error}"))
 }
 
 /// Unbinds open sessions from a history record that no longer exists. Passing

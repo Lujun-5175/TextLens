@@ -1262,7 +1262,7 @@ describe('ResultApp window interactions', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '复制' }))
     await waitFor(() => {
-      expect(api.copyText).toHaveBeenCalledWith('你：\n补充解释\n\nAI：\n补充回答')
+      expect(api.copyText).toHaveBeenCalledWith('补充回答')
     })
   })
 
@@ -1285,7 +1285,7 @@ describe('ResultApp window interactions', () => {
     await screen.findByText('瞬间回答😀')
     expect(screen.queryByText('正在等待模型响应…')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '复制' }))
-    await waitFor(() => expect(api.copyText).toHaveBeenCalledWith('你：\n快速问题\n\nAI：\n瞬间回答😀'))
+    await waitFor(() => expect(api.copyText).toHaveBeenCalledWith('瞬间回答😀'))
     stop()
   })
 
@@ -1297,7 +1297,7 @@ describe('ResultApp window interactions', () => {
     expect(screen.getAllByText('同一个问题')).toHaveLength(2)
     expect(screen.getByText('第二轮答案')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '复制' }))
-    await waitFor(() => expect(api.copyText).toHaveBeenCalledWith('你：\n同一个问题\n\nAI：\n第一轮答案\n\n你：\n同一个问题\n\nAI：\n第二轮答案'))
+    await waitFor(() => expect(api.copyText).toHaveBeenCalledWith('第二轮答案'))
   })
 
   it.each(['error', 'cancelled'] as const)('keeps prior Ask answers copyable after a %s before the first token', async (status) => {
@@ -1310,7 +1310,7 @@ describe('ResultApp window interactions', () => {
     expect(screen.queryByText('正在等待模型响应…')).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: '复制' })).not.toBeDisabled()
     fireEvent.keyDown(window, { key: 'c' })
-    await waitFor(() => expect(api.copyText).toHaveBeenCalledWith('你：\n问题A\n\nAI：\n已有答案\n\n你：\n问题B'))
+    await waitFor(() => expect(api.copyText).toHaveBeenCalledWith('已有答案'))
   })
 
   it('restores preparation failure feedback and the unsubmitted question on hydration', async () => {
@@ -1946,7 +1946,7 @@ describe('ResultApp in-place Ask conversation switching', () => {
     const copy = screen.getByRole('button', { name: '复制' })
     expect(copy.closest('.result-turn__actions--assistant')).not.toBeNull()
     expect(copy.closest('.result-actions')).toBeNull()
-    expect(copy).toHaveAttribute('title', '复制整个对话')
+    expect(copy).toHaveAttribute('title', '复制这条回答')
   })
 
   it('hides the answer copy while a request is still running', async () => {

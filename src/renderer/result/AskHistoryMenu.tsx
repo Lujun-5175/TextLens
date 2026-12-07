@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react'
-import { History, Plus, Trash2 } from 'lucide-react'
+import { Download, FolderOpen, History, Plus, Trash2 } from 'lucide-react'
 
 import type { AskConversationSummary } from '../../shared'
 import { getErrorMessage } from '../lib/errors'
@@ -7,20 +7,30 @@ import { getErrorMessage } from '../lib/errors'
 interface AskHistoryMenuProps {
   onOpenConversation: (conversationId: string) => Promise<void>
   onNewConversation: () => Promise<void>
+  onExportConversation: (conversationId: string) => Promise<string>
+  onExportAll: () => Promise<string>
+  onOpenArchive: () => Promise<void>
 }
 
 /**
  * Header popover listing stored Ask conversations. Clicking one loads it into
  * this window in place; nothing is recreated, so there is no reveal/focus
  * handshake to lose. "新对话" clears the same window back to a fresh chat.
+ * The visible list is capped, but evicted conversations are archived, not
+ * deleted; export writes a Markdown copy with its images.
  */
 export function AskHistoryMenu({
   onOpenConversation,
-  onNewConversation
+  onNewConversation,
+  onExportConversation,
+  onExportAll,
+  onOpenArchive
 }: AskHistoryMenuProps): JSX.Element {
   const [open, setOpen] = useState(false)
   const [items, setItems] = useState<AskConversationSummary[] | null>(null)
   const [error, setError] = useState('')
+  const [actionError, setActionError] = useState('')
+  const [notice, setNotice] = useState('')
   const [confirmClear, setConfirmClear] = useState(false)
   const rootRef = useRef<HTMLDivElement | null>(null)
 
@@ -37,6 +47,8 @@ export function AskHistoryMenu({
     if (!open) return
     void refresh()
     setConfirmClear(false)
+    setNotice('')
+    setActionError('')
   }, [open, refresh])
 
   useEffect(() => {
@@ -75,25 +87,60 @@ export function AskHistoryMenu({
   }, [onNewConversation])
 
   const deleteConversation = useCallback(async (id: string): Promise<void> => {
+    setActionError('')
+    setNotice('')
     try {
       await window.textLens.deleteAskConversation?.(id)
       setItems((current) => (current ?? []).filter((item) => item.id !== id))
     } catch (deleteError) {
-      setError(getErrorMessage(deleteError, '无法删除历史对话'))
+      setActionError(getErrorMessage(deleteError, '无法删除历史对话'))
     }
   }, [])
+
+  const exportConversation = useCallback(async (id: string): Promise<void> => {
+    setActionError('')
+    setNotice('')
+    try {
+      await onExportConversation(id)
+      setNotice('已导出到下载目录/TextLens-ask-export')
+    } catch (exportError) {
+      setActionError(getErrorMessage(exportError, '无法导出对话'))
+    }
+  }, [onExportConversation])
+
+  const exportAll = useCallback(async (): Promise<void> => {
+    setActionError('')
+    setNotice('')
+    try {
+      await onExportAll()
+      setNotice('已导出到下载目录/TextLens-ask-export')
+    } catch (exportError) {
+      setActionError(getErrorMessage(exportError, '无法导出全部对话'))
+    }
+  }, [onExportAll])
+
+  const openArchive = useCallback(async (): Promise<void> => {
+    setActionError('')
+    try {
+      await onOpenArchive()
+    } catch (archiveError) {
+      setActionError(getErrorMessage(archiveError, '无法打开归档目录'))
+    }
+  }, [onOpenArchive])
 
   const clearAll = useCallback(async (): Promise<void> => {
     if (!confirmClear) {
       setConfirmClear(true)
       return
     }
+    setActionError('')
+    setNotice('')
     try {
       await window.textLens.clearAskConversations?.()
       setItems([])
       setConfirmClear(false)
     } catch (clearError) {
-      setError(getErrorMessage(clearError, '无法清空历史对话'))
+      setActionError(getErrorMessage(clearError, '无法清空历史对话'))
     }
   }, [confirmClear])
 
@@ -148,6 +195,15 @@ export function AskHistoryMenu({
                     </span>
                   </button>
                   <button
+                    className="result-history__export"
+                    type="button"
+                    aria-label={`导出 ${item.title || '这条对话'}`}
+                    title="导出对话（Markdown + 图片）"
+                    onClick={() => void exportConversation(item.id)}
+                  >
+                    <Download size={13} aria-hidden="true" />
+                  </button>
+                  <button
                     className="result-history__delete"
                     type="button"
                     aria-label={`删除 ${item.title || '这条对话'}`}
@@ -160,6 +216,14 @@ export function AskHistoryMenu({
               ))
             )}
           </div>
+          {(actionError || notice) && (
+            <p
+              className={`result-history__state ${actionError ? '' : 'result-history__notice'}`}
+              role={actionError ? 'alert' : 'status'}
+            >
+              {actionError || notice}
+            </p>
+          )}
           <div className="result-history__footer">
             <button
               className="result-history__new"
@@ -168,6 +232,24 @@ export function AskHistoryMenu({
             >
               <Plus size={13} aria-hidden="true" />
               新对话
+            </button>
+            <button
+              className="result-history__export-all"
+              type="button"
+              disabled={items === null || items.length === 0}
+              onClick={() => void exportAll()}
+            >
+              <Download size={13} aria-hidden="true" />
+              导出全部
+            </button>
+            <button
+              className="result-history__archive"
+              type="button"
+              title="打开淘汰对话的归档目录"
+              onClick={() => void openArchive()}
+            >
+              <FolderOpen size={13} aria-hidden="true" />
+              归档
             </button>
             {items !== null && items.length > 0 && (
               <button

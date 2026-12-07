@@ -25,6 +25,10 @@ use serde::{Deserialize, Serialize};
 use crate::actions::ChatImage;
 
 pub(crate) const ASK_HISTORY_DIR: &str = "ask-conversations";
+/// Evicted conversations are moved here instead of being deleted; the visible
+/// list still contains only the newest few. Explicit delete/clear also remove
+/// the archived copies so a privacy delete stays a delete.
+pub(crate) const ASK_ARCHIVE_DIR: &str = "ask-conversations-archive";
 pub(crate) const ASK_HISTORY_LIMIT: usize = 3;
 const RECORD_FILE: &str = "conversation.json";
 const IMAGES_DIR: &str = "images";
@@ -98,6 +102,30 @@ pub(crate) struct RestoredAskTurn {
 
 pub(crate) fn store_root(config_dir: &Path) -> PathBuf {
     config_dir.join(ASK_HISTORY_DIR)
+}
+
+pub(crate) fn archive_root(config_dir: &Path) -> PathBuf {
+    config_dir.join(ASK_ARCHIVE_DIR)
+}
+
+/// The archive sits beside the live store, so trimming is a fast same-volume
+/// rename instead of a copy.
+fn archive_root_for_store(root: &Path) -> PathBuf {
+    root.parent()
+        .map(|parent| parent.join(ASK_ARCHIVE_DIR))
+        .unwrap_or_else(|| root.join(ASK_ARCHIVE_DIR))
+}
+
+fn archive_conversation(root: &Path, id: &str, source: &Path) -> Result<(), String> {
+    let archive = archive_root_for_store(root);
+    fs::create_dir_all(&archive).map_err(|error| format!("无法创建对话归档目录：{error}"))?;
+    let destination = archive.join(id);
+    if destination.exists() {
+        // Same id can be re-saved after an earlier eviction; keep the newest
+        // copy only.
+        fs::remove_dir_all(&destination).map_err(|error| format!("无法替换归档对话：{error}"))?;
+    }
+    fs::rename(source, &destination).map_err(|error| format!("无法归档对话：{error}"))
 }
 
 /// Saves one conversation, writing any new attachment bytes beside it. Returns
@@ -306,25 +334,186 @@ pub(crate) fn load_for_restore(
     Some((record, turns))
 }
 
+/// Exports one conversation as Markdown plus its image files.
+pub(crate) fn export_conversation(
+    root: &Path,
+    id: &str,
+    destination: &Path,
+) -> Result<PathBuf, String> {
+    let record = load_one(root, id).ok_or_else(|| "对话不存在或已损坏".to_owned())?;
+    export_record(root, &record, destination)
+}
+
+/// Exports every valid live conversation under `destination`, one folder each,
+/// and writes an index. Archived conversations are not included; they already
+/// live in their own directory.
+pub(crate) fn export_all(root: &Path, destination: &Path) -> Result<(PathBuf, usize), String> {
+    fs::create_dir_all(destination).map_err(|error| format!("无法创建导出目录：{error}"))?;
+    let mut records = Vec::new();
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            if let Some(record) = read_record(&entry.path()) {
+                records.push(record);
+            }
+        }
+    }
+    records.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+
+    let mut index = String::from("# Ask 对话导出\n\n");
+    let mut exported = 0usize;
+    for record in &records {
+        let folder = unique_export_folder(destination, record);
+        export_record(root, record, &destination.join(&folder))?;
+        index.push_str(&format!(
+            "- [{}](<{}/conversation.md>) — {}\n",
+            markdown_alt(&markdown_title(&record.title)),
+            folder,
+            record.updated_at
+        ));
+        exported += 1;
+    }
+    fs::write(destination.join("index.md"), index)
+        .map_err(|error| format!("无法写入导出索引：{error}"))?;
+    Ok((destination.to_path_buf(), exported))
+}
+
+/// A timestamped, collision-free export directory under `base`.
+pub(crate) fn unique_export_root(base: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(base).map_err(|error| format!("无法创建导出目录：{error}"))?;
+    let stamp = crate::request_log::now_iso8601()
+        .replace(':', "-")
+        .trim_end_matches('Z')
+        .to_owned();
+    let first = base.join(&stamp);
+    if !first.exists() {
+        return Ok(first);
+    }
+    for suffix in 2..1000 {
+        let candidate = base.join(format!("{stamp}-{suffix}"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err("无法创建唯一的导出目录".to_owned())
+}
+
+fn export_record(
+    root: &Path,
+    record: &AskConversation,
+    destination: &Path,
+) -> Result<PathBuf, String> {
+    let id = validated_id(&record.id).ok_or_else(|| "对话标识无效".to_owned())?;
+    let images_in = root.join(id).join(IMAGES_DIR);
+    let images_out = destination.join(IMAGES_DIR);
+    fs::create_dir_all(&images_out).map_err(|error| format!("无法创建导出目录：{error}"))?;
+
+    let mut markdown = String::new();
+    markdown.push_str(&format!("# {}\n\n", markdown_title(&record.title)));
+    markdown.push_str(&format!(
+        "- 对话时间：{} → {}\n- 模型：{} / {}\n",
+        record.created_at, record.updated_at, record.provider_id, record.model_id
+    ));
+    if !record.source_text.trim().is_empty() {
+        markdown.push_str("\n## 来源文本\n\n");
+        markdown.push_str(record.source_text.trim());
+        markdown.push('\n');
+    }
+    markdown.push_str("\n---\n");
+    for turn in &record.turns {
+        let who = if turn.role == "user" { "你" } else { "AI" };
+        markdown.push_str(&format!("\n## {who}\n\n{}\n", turn.content.trim_end()));
+        for image in &turn.images {
+            let copied = safe_file_name(&image.file)
+                && image_extension(&image.media_type)
+                    .is_some_and(|extension| image.file.ends_with(extension))
+                && images_in.join(&image.file).is_file()
+                && fs::copy(images_in.join(&image.file), images_out.join(&image.file)).is_ok();
+            if copied {
+                markdown.push_str(&format!(
+                    "\n![{}](images/{})\n",
+                    markdown_alt(&image.name),
+                    image.file
+                ));
+            } else {
+                markdown.push_str(&format!("\n图片：{}\n", image.name));
+            }
+        }
+    }
+    fs::write(destination.join("conversation.md"), markdown)
+        .map_err(|error| format!("无法写入对话导出：{error}"))?;
+    Ok(destination.to_path_buf())
+}
+
+fn markdown_title(title: &str) -> String {
+    let title = title.replace(['\r', '\n'], " ").trim().to_owned();
+    if title.is_empty() {
+        "问 AI 对话".to_owned()
+    } else {
+        title
+    }
+}
+
+fn markdown_alt(text: &str) -> String {
+    text.replace(['[', ']', '\r', '\n'], " ")
+}
+
+fn unique_export_folder(destination: &Path, record: &AskConversation) -> String {
+    let mut base = markdown_title(&record.title);
+    for invalid in ['<', '>', ':', '"', '/', '\\', '|', '?', '*'] {
+        base = base.replace(invalid, "-");
+    }
+    let base: String = base.chars().take(40).collect();
+    let base = base.trim().trim_matches('.').to_owned();
+    let base = if base.is_empty() {
+        "对话".to_owned()
+    } else {
+        base
+    };
+    let short = record.id.chars().take(8).collect::<String>();
+    let stem = format!("{base}-{short}");
+    if !destination.join(&stem).exists() {
+        return stem;
+    }
+    for suffix in 2..100 {
+        let candidate = format!("{stem}-{suffix}");
+        if !destination.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format!("{stem}-{}", record.id)
+}
+
 pub(crate) fn delete(root: &Path, id: &str) -> Result<bool, String> {
     let _guard = ASK_HISTORY_LOCK.lock();
     let Some(id) = validated_id(id) else {
         return Ok(false);
     };
     let directory = root.join(id);
-    if !directory.exists() {
-        return Ok(false);
+    let existed = directory.exists();
+    if existed {
+        fs::remove_dir_all(&directory).map_err(|error| format!("无法删除对话：{error}"))?;
     }
-    fs::remove_dir_all(&directory).map_err(|error| format!("无法删除对话：{error}"))?;
-    Ok(true)
+    // A privacy delete must also remove an older archived copy with this id.
+    let archived = archive_root_for_store(root).join(id);
+    if archived.exists() {
+        fs::remove_dir_all(&archived).map_err(|error| format!("无法删除归档对话：{error}"))?;
+    }
+    Ok(existed)
 }
 
 pub(crate) fn clear(root: &Path) -> Result<(), String> {
     let _guard = ASK_HISTORY_LOCK.lock();
-    if !root.exists() {
-        return Ok(());
+    if root.exists() {
+        fs::remove_dir_all(root).map_err(|error| format!("无法清空对话历史：{error}"))?;
     }
-    fs::remove_dir_all(root).map_err(|error| format!("无法清空对话历史：{error}"))
+    let archive = archive_root_for_store(root);
+    if archive.exists() {
+        fs::remove_dir_all(&archive).map_err(|error| format!("无法清空对话归档：{error}"))?;
+    }
+    Ok(())
 }
 
 fn read_record(directory: &Path) -> Option<AskConversation> {
@@ -371,7 +560,10 @@ fn trim_store(root: &Path, keep_id: &str) {
         if count <= ASK_HISTORY_LIMIT && total_images <= MAX_STORE_IMAGE_BYTES {
             break;
         }
-        if fs::remove_dir_all(path).is_ok() {
+        // Never destroy an evicted conversation: move it to the sibling
+        // archive. A failed move leaves it in the live store, which is safer
+        // than silently losing it.
+        if archive_conversation(root, id, path).is_ok() {
             count -= 1;
             total_images = total_images.saturating_sub(*image_bytes);
         }
@@ -543,6 +735,116 @@ mod tests {
         save(&root, conversation(id, "再保存"), &[Vec::new(), Vec::new()]).unwrap();
         clear(&root).unwrap();
         assert!(list(&root).is_empty());
+    }
+
+    #[test]
+    fn eviction_archives_the_conversation_and_its_images() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = store_root(directory.path());
+        fs::create_dir_all(&root).unwrap();
+        for (index, id) in ["a1", "a2", "a3", "a4"].iter().enumerate() {
+            let mut record = conversation(id, &format!("问题{index}"));
+            record.updated_at = format!("2026-01-0{}T00:00:00Z", index + 1);
+            fs::create_dir_all(root.join(id).join(IMAGES_DIR)).unwrap();
+            fs::write(root.join(id).join(IMAGES_DIR).join("turn-0-0.jpg"), b"img").unwrap();
+            write_record(&root.join(id), &record).unwrap();
+        }
+
+        trim_store(&root, "a4");
+
+        let archive = archive_root(directory.path());
+        assert!(archive.join("a1").join(RECORD_FILE).exists());
+        assert!(archive
+            .join("a1")
+            .join(IMAGES_DIR)
+            .join("turn-0-0.jpg")
+            .exists());
+        assert!(!root.join("a1").exists());
+        assert!(root.join("a2").exists());
+        assert!(root.join("a4").exists());
+        assert_eq!(list(&root).len(), 3);
+    }
+
+    #[test]
+    fn delete_and_clear_also_purge_archived_copies() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = store_root(directory.path());
+        fs::create_dir_all(&root).unwrap();
+        for (index, id) in ["b1", "b2", "b3", "b4"].iter().enumerate() {
+            let mut record = conversation(id, &format!("问题{index}"));
+            record.updated_at = format!("2026-01-0{}T00:00:00Z", index + 1);
+            write_record(&root.join(id), &record).unwrap();
+        }
+        trim_store(&root, "b4");
+        let archive = archive_root(directory.path());
+        assert!(archive.join("b1").exists());
+
+        // b1 is no longer listed, but deleting its id must not leave pixels in
+        // the archive.
+        assert!(!delete(&root, "b1").unwrap());
+        assert!(!archive.join("b1").exists());
+
+        save(&root, conversation("b5", "留下"), &[Vec::new(), Vec::new()]).unwrap();
+        clear(&root).unwrap();
+        assert!(!root.exists());
+        assert!(!archive.exists());
+    }
+
+    #[test]
+    fn exports_one_conversation_with_markdown_and_images() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = store_root(directory.path());
+        let id = "44444444-4444-4444-4444-444444444444";
+        save(
+            &root,
+            conversation(id, "导出我"),
+            &[vec![image("截图 1")], Vec::new()],
+        )
+        .unwrap();
+
+        let output = tempfile::tempdir().unwrap();
+        let destination = output.path().join("single");
+        let path = export_conversation(&root, id, &destination).unwrap();
+        let markdown = fs::read_to_string(path.join("conversation.md")).unwrap();
+        assert!(markdown.contains("# 导出我"));
+        assert!(markdown.contains("## 你"));
+        assert!(markdown.contains("## AI"));
+        assert!(markdown.contains("answer"));
+        assert!(markdown.contains("![截图 1](images/turn-0-0.jpg)"));
+        assert!(destination.join(IMAGES_DIR).join("turn-0-0.jpg").exists());
+    }
+
+    #[test]
+    fn exports_every_conversation_with_an_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = store_root(directory.path());
+        save(
+            &root,
+            conversation("55555555-5555-5555-5555-555555555555", "第一问"),
+            &[Vec::new(), Vec::new()],
+        )
+        .unwrap();
+        save(
+            &root,
+            conversation("66666666-6666-6666-6666-666666666666", "第二问"),
+            &[Vec::new(), Vec::new()],
+        )
+        .unwrap();
+
+        let output = tempfile::tempdir().unwrap();
+        let destination = output.path().join("all");
+        let (path, count) = export_all(&root, &destination).unwrap();
+        assert_eq!(count, 2);
+        let index = fs::read_to_string(path.join("index.md")).unwrap();
+        assert_eq!(index.matches("conversation.md").count(), 2);
+        assert_eq!(
+            fs::read_dir(&path)
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .count(),
+            2
+        );
     }
 
     #[test]
