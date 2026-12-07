@@ -2743,7 +2743,7 @@ fn build_blank_ask_seed_system(action: &ActionDefinition) -> Result<String, Acti
 /// Appended at request time to Explain and Ask, not stored in the editable
 /// action prompts: adding a diagram convention must not force a settings
 /// migration for every existing installation.
-const SVG_DIAGRAM_RULE: &str = "图示规则：仅当关系、流程、结构或几何用文字明显更难说清时，才在回答中插入一个 ```svg 代码块。SVG 必须自包含：包含 viewBox，线条和文字使用 currentColor，背景透明；图题和说明放在 <title>/<desc> 里，不要在 SVG 内部再画标题或说明框；不要使用脚本、事件属性、foreignObject、<style> 或任何外部资源。标签简短，最多一个图，不要为了配图而配图。";
+const SVG_DIAGRAM_RULE: &str = "图示规则：用户要求画图，或曲线/均衡、流程/管道、层次/树、时序/并发、分布/对比等关系用图明显更易理解时，插入最多一个完整的 ```svg 代码块；纯定义、列表、简单事实或用户要求纯文字时不画。SVG 必须静态、自包含、根节点含 viewBox 且完整闭合；画布参考 560×360，按内容调整并留足边距，字号 16–20，线宽 1.5–2.5。背景透明，轴、文字、箭头用 currentColor；可用 1–3 种中等明度的强调色（如 #4f8ef7、#d9822b、#4f9e6a），虚线表示参考线或变化，半透明填充（fill-opacity 约 0.2）区分区域。图题只写 <title>（≤20 字），图注只写 <desc>（≤60 字），图内不要再画标题框或说明框。禁止脚本、事件属性、style、foreignObject、image、use、动画、filter 和任何外部资源，只允许内部 #id 引用。源码尽量控制在 4000 字符内。输出前检查：围栏闭合、曲线形状/交点/箭头符合学科逻辑、标签简短且不重叠不越界、四周无多余留白；不要编造数据，图示只用于辅助解释。";
 
 fn expand_ask_seed(
     action: &ActionDefinition,
@@ -4285,6 +4285,10 @@ mod tests {
         let built = build_prompt(explain, "source", &settings, None, "request-svg").unwrap();
         assert!(built.system.contains("```svg"));
         assert!(built.system.contains("currentColor"));
+        assert!(built.system.contains("viewBox"));
+        assert!(built.system.contains("fill-opacity"));
+        assert!(built.system.contains("最多一个"));
+        assert!(built.system.contains("不要编造数据"));
 
         let summary = settings
             .actions

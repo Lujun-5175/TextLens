@@ -193,6 +193,45 @@ describe('SafeMarkdown', () => {
     expect(container.querySelector('.markdown-code-block')).toBeNull()
   })
 
+  it('keeps translucent area fills and mid-tone accent colours', () => {
+    const { container } = render(
+      <SafeMarkdown
+        content={
+          '```svg\n' +
+          '<svg viewBox="0 0 100 100"><title>无谓损失</title>' +
+          '<path d="M10 10L90 90" fill="#4f8ef7" fill-opacity="0.2" stroke="currentColor"/>' +
+          '</svg>\n' +
+          '```'
+        }
+        onOpenExternal={() => undefined}
+      />
+    )
+
+    const path = container.querySelector('.markdown-svg svg path')
+    expect(path).not.toBeNull()
+    expect(path?.getAttribute('fill')).toBe('#4f8ef7')
+    expect(path?.getAttribute('fill-opacity')).toBe('0.2')
+    expect(path?.getAttribute('stroke')).toBe('currentColor')
+  })
+
+  it('renders every svg fence in one answer', () => {
+    const { container } = render(
+      <SafeMarkdown
+        content={
+          '```svg\n<svg viewBox="0 0 10 10"><title>图一</title><circle cx="5" cy="5" r="4"/></svg>\n```\n\n' +
+          '中间说明\n\n' +
+          '```svg\n<svg viewBox="0 0 10 10"><title>图二</title><rect width="8" height="8"/></svg>\n```'
+        }
+        onOpenExternal={() => undefined}
+      />
+    )
+
+    const figures = container.querySelectorAll('.markdown-svg')
+    expect(figures).toHaveLength(2)
+    expect(figures[0]).toHaveTextContent('图一')
+    expect(figures[1]).toHaveTextContent('图二')
+  })
+
   it('leaves an incomplete svg fence as a code block', () => {
     const { container } = render(
       <SafeMarkdown
