@@ -27,9 +27,10 @@
   --success-soft: rgba(55, 121, 79, 0.12);
   --warning: #a06b15;
   --warning-soft: rgba(160, 107, 21, 0.13);
-  /* Attachment names are metadata, not body text: one blue that stays legible
-     on light surfaces (>=4.5:1 on the accent-tinted user bubble) and flips
-     lighter on dark ones. */
+  /* Attachment names are metadata, not body text. The fallback is a blue that
+     stays legible on the accent-tinted user bubble; modern WebViews derive the
+     hue from the active theme accent (see the @supports block below) so a
+     violet or green palette never shows a stray blue chip. */
   --attachment-text: #1a5f93;
   --shadow-sm: 0 2px 10px rgba(78, 64, 44, 0.1);
   --shadow-md: 0 8px 24px rgba(78, 64, 44, 0.13);
@@ -328,5 +329,8 @@ textarea.control {
 @supports (color: color-mix(in srgb, black, white)) {
   :root {
     --border-subtle: color-mix(in srgb, var(--border) 65%, transparent);
+    /* Keep metadata in the palette's own hue; mixing toward --text preserves
+       contrast on the accent-tinted bubble in both appearances. */
+    --attachment-text: color-mix(in srgb, var(--accent) 72%, var(--text));
   }
 }
