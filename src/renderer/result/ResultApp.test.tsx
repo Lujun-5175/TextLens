@@ -549,10 +549,14 @@ describe('ResultApp window interactions', () => {
       expect(container.querySelector('.translation-route__code')).toHaveTextContent('EN')
       expect(container.querySelector('.translation-route__target > span')).toHaveTextContent('CN')
 
+      const appActions = container.querySelector('.result-app-actions')!
+      expect(
+        [...appActions.querySelectorAll('button')].map((button) => button.getAttribute('aria-label'))
+      ).toEqual(['置顶结果窗口'])
+
       const actions = container.querySelector('.result-window-actions')!
       const buttons = [...actions.querySelectorAll('button')]
       expect(buttons.map((button) => button.getAttribute('aria-label'))).toEqual([
-        '置顶结果窗口',
         '最小化结果窗口',
         '最大化结果窗口',
         '关闭结果窗口'
@@ -1799,7 +1803,7 @@ describe('ResultApp in-place Ask conversation switching', () => {
     expect(screen.queryByText('旧答案')).not.toBeInTheDocument()
   })
 
-  it('keeps the Ask history control in the window action cluster', async () => {
+  it('keeps the Ask history control in the header action cluster', async () => {
     const initial = resultSnapshot({
       actionId: 'ask-ai',
       content: '',
@@ -1807,12 +1811,23 @@ describe('ResultApp in-place Ask conversation switching', () => {
       transcript: []
     })
     const { container } = await renderResult(initial, settingsWithFontSize())
-    const actions = container.querySelector('.result-window-actions')
+    const actions = container.querySelector('.result-app-actions')
     expect(actions).not.toBeNull()
     expect(actions?.querySelector('[aria-label="历史对话"]')).not.toBeNull()
     expect(
       container.querySelector('.result-heading')?.querySelector('[aria-label="历史对话"]')
     ).toBeNull()
+  })
+
+  it('keeps the header content at the edge and the controls on the right', async () => {
+    const { container } = await renderResult()
+    const header = container.querySelector('.result-header')
+    expect(header?.querySelector('.result-heading')).not.toBeNull()
+    expect(header?.querySelector('.result-app-actions')).not.toBeNull()
+
+    const controls = header?.querySelector('.result-window-actions')
+    expect(controls?.querySelector('.result-window-divider')).not.toBeNull()
+    expect(controls?.querySelectorAll('button')).toHaveLength(3)
   })
 
   it('withdraws a failed question into the composer for editing', async () => {

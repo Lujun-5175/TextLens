@@ -2114,7 +2114,7 @@ function ResultSessionApp({
             )}
           </div>
         </div>
-        <div className="result-window-actions" data-no-drag>
+        <div className="result-app-actions" data-no-drag>
           {isAsk && (
             <AskHistoryMenu
               onOpenConversation={loadStoredConversation}
@@ -2141,6 +2141,9 @@ function ResultSessionApp({
             title={pinned ? '取消置顶' : '置顶'} onClick={() => void togglePin()}>
             <Pin size={16} className={pinned ? 'result-pin__icon--active' : ''} />
           </button>
+        </div>
+        <div className="result-window-actions" data-no-drag>
+          <span className="result-window-divider" aria-hidden="true" />
           <button
             className="icon-button result-minimize"
             type="button"

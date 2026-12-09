@@ -186,9 +186,9 @@ body,
 .result-header {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  height: 30px;
-  padding: 1px 8px 1px 10px;
+  justify-content: flex-start;
+  height: 38px;
+  padding: 0 8px 0 12px;
   cursor: default;
   user-select: none;
   background: var(--surface-muted);
@@ -219,6 +219,23 @@ body,
   flex: 0 0 auto;
   gap: 2px;
   align-items: center;
+  margin-left: 8px;
+}
+
+.result-app-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 2px;
+  align-items: center;
+  margin-left: auto;
+}
+
+.result-window-divider {
+  flex: 0 0 auto;
+  width: 1px;
+  height: 16px;
+  margin-right: 6px;
+  background: var(--border);
 }
 
 .result-window--windows .result-header {
@@ -232,6 +249,10 @@ body,
 }
 
 .result-window--windows .result-window-actions {
+  gap: 0;
+}
+
+.result-window--windows .result-app-actions {
   gap: 0;
 }
 
@@ -287,7 +308,7 @@ body,
 
 .result-heading h1 {
   flex: 0 1 auto;
-  max-width: 92px;
+  max-width: 112px;
   margin: 0;
   overflow: hidden;
   font-size: var(--text-md);
@@ -298,7 +319,7 @@ body,
 }
 
 .result-window--windows .result-heading h1 {
-  max-width: 72px;
+  max-width: 96px;
   font-size: var(--text-sm);
 }
 
@@ -338,7 +359,7 @@ body,
   justify-content: space-between;
   width: 100%;
   min-width: 0;
-  height: 24px;
+  height: 28px;
   padding: 1px 6px 1px 8px;
   color: var(--text-secondary);
   font-size: var(--text-xs);
@@ -633,6 +654,14 @@ body,
   display: none;
 }
 
+@media (max-width: 900px) {
+  /* In a narrow window the header cannot also hold the cost line: three window
+     buttons plus pin and settings already take the right edge. */
+  .result-usage {
+    display: none;
+  }
+}
+
 @media (max-width: 400px) {
   .result-heading__line {
     gap: 4px;
@@ -644,12 +673,6 @@ body,
 
   .result-model-switch {
     max-width: 105px;
-  }
-
-  /* Three window buttons (minimize, maximize, close) plus the pin and the
-     settings gear leave no room for the cost line. */
-  .result-usage {
-    display: none;
   }
 }
 
@@ -965,8 +988,6 @@ body,
   padding: 8px 12px;
   background: var(--accent-soft);
   background: color-mix(in srgb, var(--accent) 14%, var(--surface-solid));
-  border: 1px solid var(--accent);
-  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--border));
   border-radius: var(--radius-md);
   /* Tail on the side the message came from. */
   border-bottom-right-radius: var(--radius-xs);
@@ -2276,13 +2297,13 @@ body,
      right-hand action cluster, but a 300px panel opening leftward would still
      be clipped by the window edge. Fixed to the top-right always fits. */
   position: fixed;
-  top: 36px;
+  top: 44px;
   right: 8px;
   z-index: var(--z-popover);
   display: flex;
   flex-direction: column;
   width: min(300px, calc(100vw - 16px));
-  max-height: min(360px, calc(100vh - 44px));
+  max-height: min(360px, calc(100vh - 52px));
   overflow: hidden;
   background: var(--surface-solid);
   border: 1px solid var(--border);
