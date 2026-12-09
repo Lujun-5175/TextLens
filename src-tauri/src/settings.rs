@@ -1285,6 +1285,7 @@ fn migrate_v1(value: serde_json::Value) -> Result<LoadedSettings, SettingsError>
                     search_engine_id: (action.kind == ActionKind::Search)
                         .then(|| crate::models::DEFAULT_ACTIVE_SEARCH_ENGINE_ID.to_owned()),
                     thinking_mode: crate::models::ThinkingMode::Off,
+                    diagram_enabled: None,
                 }
             })
             .collect()

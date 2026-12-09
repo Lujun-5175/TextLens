@@ -332,7 +332,8 @@ const aiActionBaseShape = {
     .refine((prompt) => prompt.includes(TEXT_PLACEHOLDER), {
       message: `AI 提示词必须包含 ${TEXT_PLACEHOLDER}`
     }),
-  thinkingMode: thinkingModeSchema.default('off')
+  thinkingMode: thinkingModeSchema.default('off'),
+  diagramEnabled: z.boolean().optional()
 } as const
 
 export const aiActionSchema = z
@@ -375,6 +376,18 @@ export type CustomActionDefinition = z.infer<typeof customActionSchema>
 
 export function isAiActionDefinition(action: ActionDefinition): action is AiActionDefinition {
   return aiActionKindSchema.safeParse(action.kind).success
+}
+
+/**
+ * Mirrors `ActionDefinition::diagram_enabled` in Rust: an explicit override
+ * wins; Explain keeps its old behavior; custom actions using the explain-shaped
+ * `<explain_input>` prompt opt in. Ask is handled by its own seed path.
+ */
+export function actionDiagramEnabled(action: ActionDefinition): boolean {
+  if (!isAiActionDefinition(action)) return false
+  if (action.diagramEnabled !== undefined) return action.diagramEnabled
+  return action.kind === 'explain'
+    || (action.kind === 'custom' && action.prompt.includes('<explain_input>'))
 }
 
 export function isSearchActionDefinition(action: ActionDefinition): action is SearchActionDefinition {
@@ -800,7 +813,9 @@ export const resultHistoryEntrySchema = z
     modelId: z.string().max(256),
     sourceText: z.string(),
     content: z.string(),
+    question: z.string().optional(),
     usage: tokenUsageSchema.optional(),
+    pinned: z.boolean().default(false),
     truncated: z.boolean().optional()
   })
   .strict()

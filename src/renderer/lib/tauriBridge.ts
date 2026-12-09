@@ -463,6 +463,12 @@ export function installTauriBridge(): void {
         modelId: options?.modelId ?? null
       }))
     },
+    async editResultSource(sessionId: string, sourceText: string) {
+      return parseRunActionResult(await invoke(TAURI_COMMANDS.editResultSource, {
+        sessionId: requiredSessionId(sessionId),
+        sourceText
+      }))
+    },
     async continueAction(
       sessionId: string,
       question: string,
@@ -514,6 +520,22 @@ export function installTauriBridge(): void {
     async deleteResultHistoryEntry(id: string): Promise<boolean> {
       return await invoke<boolean>(TAURI_COMMANDS.deleteResultHistoryEntry, { id })
     },
+    async openResultHistory(id: string): Promise<string> {
+      return await invoke<string>(TAURI_COMMANDS.openResultHistory, { entryId: id })
+    },
+    async setResultHistoryPinned(
+      id: string,
+      pinned: boolean
+    ): Promise<ResultHistoryEntry> {
+      const payload = await invoke<unknown>(TAURI_COMMANDS.setResultHistoryPinned, {
+        id,
+        pinned
+      })
+      return resultHistoryEntrySchema.parse(payload)
+    },
+    async exportResultHistoryEntry(id: string): Promise<string> {
+      return await invoke<string>(TAURI_COMMANDS.exportResultHistoryEntry, { id })
+    },
     async copyResultHistoryEntry(id: string): Promise<void> {
       await invoke(TAURI_COMMANDS.copyResultHistoryEntry, { id })
     },
@@ -559,6 +581,34 @@ export function installTauriBridge(): void {
         conversationId
       })
       return resultSessionSnapshotSchema.parse(payload)
+    },
+    async restoreArchivedAskConversation(
+      sessionId: string,
+      conversationId: string
+    ): Promise<ResultSessionSnapshot> {
+      const payload = await invoke<unknown>(TAURI_COMMANDS.restoreArchivedAskConversation, {
+        sessionId,
+        conversationId
+      })
+      return resultSessionSnapshotSchema.parse(payload)
+    },
+    async renameAskConversation(
+      id: string,
+      title: string
+    ): Promise<AskConversationSummary> {
+      return await invoke<AskConversationSummary>(TAURI_COMMANDS.renameAskConversation, {
+        id,
+        title
+      })
+    },
+    async setAskConversationPinned(
+      id: string,
+      pinned: boolean
+    ): Promise<AskConversationSummary> {
+      return await invoke<AskConversationSummary>(TAURI_COMMANDS.setAskConversationPinned, {
+        id,
+        pinned
+      })
     },
     async resetAskConversation(sessionId: string): Promise<ResultSessionSnapshot> {
       const payload = await invoke<unknown>(TAURI_COMMANDS.resetAskConversation, { sessionId })

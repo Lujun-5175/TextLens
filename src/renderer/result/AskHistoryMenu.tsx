@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useId, useRef, useState, type JSX } from 'react'
-import { Download, FolderOpen, History, Plus, Trash2 } from 'lucide-react'
+import { Download, FolderOpen, History, Pencil, Pin, Plus, Search, Trash2 } from 'lucide-react'
 
 import type { AskConversationSummary } from '../../shared'
 import { getErrorMessage } from '../lib/errors'
 
 interface AskHistoryMenuProps {
   onOpenConversation: (conversationId: string) => Promise<void>
+  onRestoreArchivedConversation: (conversationId: string) => Promise<void>
   onNewConversation: () => Promise<void>
   onExportConversation: (conversationId: string) => Promise<string>
   onExportAll: () => Promise<string>
@@ -21,6 +22,7 @@ interface AskHistoryMenuProps {
  */
 export function AskHistoryMenu({
   onOpenConversation,
+  onRestoreArchivedConversation,
   onNewConversation,
   onExportConversation,
   onExportAll,
@@ -33,6 +35,10 @@ export function AskHistoryMenu({
   const [archiveOpen, setArchiveOpen] = useState(false)
   const [archiveError, setArchiveError] = useState('')
   const [error, setError] = useState('')
+  const [query, setQuery] = useState('')
+  const [renamingId, setRenamingId] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [renameBusy, setRenameBusy] = useState(false)
   const [actionError, setActionError] = useState('')
   const [notice, setNotice] = useState('')
   const [confirmClear, setConfirmClear] = useState(false)
@@ -70,6 +76,7 @@ export function AskHistoryMenu({
   useEffect(() => {
     if (!open) return
     void refresh()
+    setQuery('')
     setConfirmClear(false)
     setConfirmDeleteId('')
     setConfirmArchiveDeleteId('')
@@ -77,6 +84,9 @@ export function AskHistoryMenu({
     setBusy('')
     setNotice('')
     setActionError('')
+    setRenamingId(null)
+    setRenameDraft('')
+    setRenameBusy(false)
   }, [open, refresh])
 
   useEffect(() => {
@@ -114,6 +124,19 @@ export function AskHistoryMenu({
       })
       .finally(() => setBusy(''))
   }, [busy, onOpenConversation])
+
+  const restoreArchivedConversation = useCallback((id: string): void => {
+    if (busy) return
+    setBusy(`restore:${id}`)
+    setActionError('')
+    setNotice('')
+    void onRestoreArchivedConversation(id)
+      .then(() => setOpen(false))
+      .catch((restoreError) => {
+        setActionError(getErrorMessage(restoreError, '无法恢复归档对话'))
+      })
+      .finally(() => setBusy(''))
+  }, [busy, onRestoreArchivedConversation])
 
   const startNewConversation = useCallback((): void => {
     if (busy) return
@@ -253,6 +276,68 @@ export function AskHistoryMenu({
     }
   }, [busy, confirmClear])
 
+  const togglePinned = useCallback(async (item: AskConversationSummary): Promise<void> => {
+    if (busy) return
+    const setPinned = window.textLens.setAskConversationPinned
+    if (!setPinned) {
+      setActionError('当前版本不支持置顶对话')
+      return
+    }
+    setBusy(`pin:${item.id}`)
+    setActionError('')
+    setNotice('')
+    try {
+      const updated = await setPinned(item.id, !item.pinned)
+      setItems((current) => current?.map((entry) => entry.id === updated.id ? updated : entry) ?? current)
+      setArchiveItems((current) => current?.map((entry) => entry.id === updated.id ? updated : entry) ?? current)
+      setNotice(updated.pinned ? '已置顶对话；置顶不会被自动归档' : '已取消置顶')
+      await refresh()
+    } catch (pinError) {
+      setActionError(getErrorMessage(pinError, '无法更新置顶状态'))
+    } finally {
+      setBusy('')
+    }
+  }, [busy, refresh])
+
+  const beginRename = useCallback((item: AskConversationSummary): void => {
+    if (busy) return
+    setRenamingId(item.id)
+    setRenameDraft(item.title)
+    setActionError('')
+    setNotice('')
+  }, [busy])
+
+  const saveRename = useCallback(async (): Promise<void> => {
+    if (!renamingId || renameBusy) return
+    const rename = window.textLens.renameAskConversation
+    if (!rename) {
+      setActionError('当前版本不支持重命名对话')
+      return
+    }
+    setRenameBusy(true)
+    setActionError('')
+    setNotice('')
+    try {
+      const updated = await rename(renamingId, renameDraft)
+      setItems((current) => current?.map((entry) => entry.id === updated.id ? updated : entry) ?? current)
+      setArchiveItems((current) => current?.map((entry) => entry.id === updated.id ? updated : entry) ?? current)
+      setRenamingId(null)
+      setRenameDraft('')
+      setNotice('已重命名对话')
+    } catch (renameError) {
+      setActionError(getErrorMessage(renameError, '无法重命名对话'))
+    } finally {
+      setRenameBusy(false)
+    }
+  }, [renameDraft, renameBusy, renamingId])
+
+  const normalizedQuery = query.trim().toLocaleLowerCase()
+  const matchesQuery = (item: AskConversationSummary): boolean =>
+    normalizedQuery === ''
+    || `${item.title} ${item.modelId}`.toLocaleLowerCase().includes(normalizedQuery)
+  const visibleItems = items?.filter(matchesQuery) ?? null
+  const visibleArchiveItems = archiveItems?.filter(matchesQuery) ?? null
+
   return (
     <div className="result-history" ref={rootRef} data-no-drag>
       <button
@@ -278,21 +363,73 @@ export function AskHistoryMenu({
             <span>历史对话</span>
             <span className="result-history__privacy">本机明文保存</span>
           </div>
+          <div className="result-history__search">
+            <Search size={13} aria-hidden="true" />
+            <input
+              className="result-history__search-input"
+              type="search"
+              aria-label="搜索历史对话"
+              placeholder="搜索标题或模型…"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+            />
+          </div>
+          {renamingId && (
+            <form
+              className="result-history__rename"
+              onSubmit={(event) => {
+                event.preventDefault()
+                void saveRename()
+              }}
+            >
+              <input
+                className="result-history__rename-input"
+                aria-label="对话标题"
+                maxLength={80}
+                autoFocus
+                value={renameDraft}
+                onChange={(event) => setRenameDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape') {
+                    event.preventDefault()
+                    setRenamingId(null)
+                    setRenameDraft('')
+                  }
+                }}
+              />
+              <button className="result-history__rename-save" type="submit" disabled={renameBusy}>
+                {renameBusy ? '保存中…' : '保存'}
+              </button>
+              <button
+                className="result-history__rename-cancel"
+                type="button"
+                disabled={renameBusy}
+                onClick={() => {
+                  setRenamingId(null)
+                  setRenameDraft('')
+                }}
+              >
+                取消
+              </button>
+            </form>
+          )}
           <div className="result-history__list" role="list">
             {error ? (
               <p className="result-history__state" role="alert">{error}</p>
-            ) : items === null ? (
+            ) : visibleItems === null ? (
               <p className="result-history__state">正在读取…</p>
-            ) : items.length === 0 ? (
+            ) : items?.length === 0 ? (
               <p className="result-history__state">还没有历史对话</p>
+            ) : visibleItems.length === 0 ? (
+              <p className="result-history__state">没有匹配的对话</p>
             ) : (
-              items.map((item) => {
+              visibleItems.map((item) => {
                 const current = item.id === currentId
                 const confirming = item.id === confirmDeleteId
                 const deleting = busy === `delete:${item.id}`
                 return (
                   <div
-                    className={`result-history__row ${current ? 'is-current' : ''}`}
+                    className={`result-history__row ${current ? 'is-current' : ''} ${item.pinned ? 'is-pinned' : ''}`}
                     key={item.id}
                     role="listitem"
                   >
@@ -315,6 +452,28 @@ export function AskHistoryMenu({
                         {` · ${item.turnCount} 轮`}
                         {item.hasImages ? ' · 含图' : ''}
                       </span>
+                    </button>
+                    <button
+                      className={`result-history__pin ${item.pinned ? 'is-pinned' : ''}`}
+                      type="button"
+                      disabled={busy !== ''}
+                      aria-label={item.pinned
+                        ? `取消置顶 ${item.title || '这条对话'}`
+                        : `置顶 ${item.title || '这条对话'}`}
+                      title={item.pinned ? '取消置顶（置顶不会被自动归档）' : '置顶（不会被自动归档）'}
+                      onClick={() => void togglePinned(item)}
+                    >
+                      <Pin size={13} aria-hidden="true" />
+                    </button>
+                    <button
+                      className="result-history__rename-trigger"
+                      type="button"
+                      disabled={busy !== ''}
+                      aria-label={`重命名 ${item.title || '这条对话'}`}
+                      title="重命名对话"
+                      onClick={() => beginRename(item)}
+                    >
+                      <Pencil size={13} aria-hidden="true" />
                     </button>
                     <button
                       className="result-history__export"
@@ -368,13 +527,15 @@ export function AskHistoryMenu({
               </div>
               {archiveError ? (
                 <p className="result-history__state" role="alert">{archiveError}</p>
-              ) : archiveItems === null ? (
+              ) : visibleArchiveItems === null ? (
                 <p className="result-history__state">正在读取…</p>
-              ) : archiveItems.length === 0 ? (
+              ) : archiveItems?.length === 0 ? (
                 <p className="result-history__state">归档为空</p>
+              ) : visibleArchiveItems.length === 0 ? (
+                <p className="result-history__state">没有匹配的归档</p>
               ) : (
                 <div className="result-history__list" role="list">
-                  {archiveItems.map((item) => {
+                  {visibleArchiveItems.map((item) => {
                     const confirming = item.id === confirmArchiveDeleteId
                     return (
                       <div
@@ -382,7 +543,14 @@ export function AskHistoryMenu({
                         key={item.id}
                         role="listitem"
                       >
-                        <div className="result-history__open result-history__open--static">
+                        <button
+                          className="result-history__open"
+                          type="button"
+                          disabled={busy !== ''}
+                          aria-label={`恢复归档 ${item.title || '这条对话'}`}
+                          title="恢复到当前窗口"
+                          onClick={() => restoreArchivedConversation(item.id)}
+                        >
                           <span className="result-history__title" title={item.title}>
                             {item.title || '问 AI 对话'}
                           </span>
@@ -391,7 +559,7 @@ export function AskHistoryMenu({
                             {` · ${item.turnCount} 轮`}
                             {item.hasImages ? ' · 含图' : ''}
                           </span>
-                        </div>
+                        </button>
                         <button
                           className={`result-history__delete ${confirming ? 'is-confirming' : ''}`}
                           type="button"

@@ -12,4 +12,5 @@ export interface AskConversationSummary {
   modelId: string
   turnCount: number
   hasImages: boolean
+  pinned: boolean
 }

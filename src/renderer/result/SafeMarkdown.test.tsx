@@ -193,6 +193,24 @@ describe('SafeMarkdown', () => {
     expect(container.querySelector('.markdown-code-block')).toBeNull()
   })
 
+  it('recovers a raw inline svg block the model forgot to fence', () => {
+    const { container } = render(
+      <SafeMarkdown
+        content={
+          '画成流程图会更直观： <svg viewBox="0 0 100 100">' +
+          '<title>原始图</title><circle cx="50" cy="50" r="40" fill="currentColor" /></svg>\n后续说明。'
+        }
+        onOpenExternal={() => undefined}
+      />
+    )
+
+    const figure = container.querySelector('.markdown-svg')
+    expect(figure).not.toBeNull()
+    expect(figure?.querySelector('svg circle')).not.toBeNull()
+    expect(figure).toHaveTextContent('原始图')
+    expect(container.querySelector('.markdown-code-block')).toBeNull()
+  })
+
   it('exposes the raw svg source and copies it when the preview strips parts', async () => {
     const copyText = vi.fn<(text: string) => Promise<void>>(async () => undefined)
     stubClipboard(copyText)

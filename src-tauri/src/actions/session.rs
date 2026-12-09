@@ -1092,6 +1092,46 @@ impl SessionTable {
         true
     }
 
+    /// Seeds a completed result loaded from local history. The session has no
+    /// network request behind it, so the snapshot is written directly and the
+    /// next continue/retry starts from the restored context.
+    pub(super) fn seed_completed_result(
+        &mut self,
+        session_id: &str,
+        content: String,
+        transcript: Vec<crate::models::TranscriptTurn>,
+        usage: Option<RequestUsage>,
+    ) -> Result<ActionSnapshot, SessionError> {
+        let Some(SessionEntry::Open(state)) = self.entries.get_mut(session_id) else {
+            return Err(SessionError::Ended);
+        };
+        if !matches!(state.request_slot, RequestSlot::Vacant) {
+            return Err(SessionError::Busy);
+        }
+        state.snapshot.status = ActionSnapshotStatus::Completed;
+        state.snapshot.content_scalar_count = content.chars().count() as u64;
+        state.snapshot.content = content;
+        state.snapshot.thinking_content.clear();
+        state.snapshot.last_sequence = EventSequence::NONE;
+        state.snapshot.last_content_sequence = EventSequence::NONE;
+        state.snapshot.generation_notice = None;
+        state.snapshot.error_code = None;
+        state.snapshot.error_message = None;
+        state.snapshot.retryable = false;
+        state.snapshot.preparation_failure = None;
+        state.snapshot.transcript = transcript;
+        state.allow_continue_without_content = false;
+        state.usage = usage;
+        state.pending_events.clear();
+        // A restored snapshot starts at sequence 0; the next request must
+        // continue numbering from there or the renderer rejects the delta.
+        state.next_sequence = EventSequence::NONE;
+        state.snapshot_absorbed_through = EventSequence::NONE;
+        state.ready = true;
+        state.pending_handshake = None;
+        Ok(state.snapshot.clone())
+    }
+
     /// Replaces the live Ask conversation in place: no new window, no new
     /// session. The next question continues from the restored messages.
     pub(super) fn seed_restored_conversation(

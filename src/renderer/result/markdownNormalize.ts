@@ -496,12 +496,71 @@ function expandInlineFence(
   return result
 }
 
+/**
+ * Models occasionally ignore the required ```svg fence and emit a raw
+ * `<svg>...</svg>` block inline. `skipHtml` would otherwise drop it, so wrap
+ * complete raw SVG blocks in a proper fence before Markdown parsing. Fenced
+ * code is left alone: a raw SVG sample inside a code block is content, not a
+ * figure.
+ */
+function normalizeRawSvgBlocks(source: string): string {
+  if (!/<svg\b/iu.test(source)) return source
+
+  const lines = source.replace(/\r\n?/gu, '\n').split('\n')
+  const parts: Array<{ fenced: boolean; text: string }> = []
+  let buffer: string[] = []
+  let fenceLines: string[] | null = null
+  let fenceChar: string | null = null
+  let fenceLength = 0
+
+  const flush = (fenced: boolean, text: string): void => {
+    if (text.length > 0) parts.push({ fenced, text })
+  }
+
+  for (const line of lines) {
+    if (fenceLines !== null) {
+      fenceLines.push(line)
+      if (fenceChar !== null && isMatchingFenceClose(line, fenceChar, fenceLength)) {
+        flush(true, fenceLines.join('\n'))
+        fenceLines = null
+        fenceChar = null
+      }
+      continue
+    }
+
+    const match = line.match(FENCE_MARKER)
+    if (match && !(match[1]![0] === '`' && match[2]!.includes('`'))) {
+      flush(false, buffer.join('\n'))
+      buffer = []
+      fenceChar = match[1]![0]!
+      fenceLength = match[1]!.length
+      fenceLines = [line]
+      continue
+    }
+    buffer.push(line)
+  }
+  if (fenceLines !== null) flush(true, fenceLines.join('\n'))
+  if (buffer.length > 0) flush(false, buffer.join('\n'))
+
+  const rawSvg = /<svg\b[^>]*>[\s\S]*?<\/svg>/giu
+  return parts
+    .map((part) =>
+      part.fenced
+        ? part.text
+        : part.text.replace(
+            rawSvg,
+            (svg) => `\n\n\`\`\`svg\n${svg.trim()}\n\`\`\`\n\n`
+          )
+    )
+    .join('\n')
+}
+
 export function normalizeMarkdownSource(source: string): string {
   if (!source) return source
 
   // The transport has already decoded JSON. Literal escapes are content,
   // especially inside code, regular expressions and Windows paths.
-  const text = normalizeLatexDelimiters(source).replace(/\r\n?/gu, '\n')
+  const text = normalizeLatexDelimiters(normalizeRawSvgBlocks(source)).replace(/\r\n?/gu, '\n')
   const lines = expandInlineFences(text.split('\n'))
   const out: string[] = []
   let fenceChar: string | null = null

@@ -7,6 +7,7 @@ import {
   DEFAULT_SEARCH_ENGINES,
   TEXT_PLACEHOLDER,
   THINKING_LEVEL_LABELS,
+  actionDiagramEnabled,
   aiActionKindSchema,
   clampThinkingMode,
   defaultThinkingLevel,
@@ -81,6 +82,7 @@ export interface ActionEditorValue {
   thinkingModel?: ProviderModel
   thinkingMode?: ThinkingMode
   searchEngineId?: SearchEngineId
+  diagramEnabled?: boolean
 }
 
 interface ModelRoute {
@@ -143,6 +145,9 @@ export function CustomActionDialog({
   const [providerId, setProviderId] = useState(initialAi?.providerId ?? '')
   const [modelId, setModelId] = useState(initialAi?.modelId ?? '')
   const [thinkingMode, setThinkingMode] = useState<ThinkingMode>(initialAi?.thinkingMode ?? 'off')
+  const [diagramEnabled, setDiagramEnabled] = useState(
+    action ? actionDiagramEnabled(action) : false
+  )
   const [searchEngineId, setSearchEngineId] = useState<SearchEngineId>(initialSearchEngineId)
   const [prompt, setPrompt] = useState(initialAi?.prompt ?? DEFAULT_ACTION_PROMPTS.custom)
   const [error, setError] = useState('')
@@ -295,6 +300,7 @@ export function CustomActionDialog({
         providerId,
         modelId,
         thinkingMode: resolvedThinkingMode,
+        ...(kind === 'ask' ? {} : { diagramEnabled }),
         ...(selectedChoice && detectedModels[selectedChoice.value] ? { thinkingModel: detectedModels[selectedChoice.value] } : {})
       })
       return
@@ -320,8 +326,16 @@ export function CustomActionDialog({
   }
 
   const changeKind = (next: ActionKind): void => {
-    setPrompt((current) => promptAfterKindChange(kind, next, current))
+    const nextPrompt = promptAfterKindChange(kind, next, prompt)
+    setPrompt(nextPrompt)
     setKind(next)
+    // Keep the per-action default in sync with the kind the dialog will save:
+    // a new Explain draws, a custom action only opts in when its prompt uses
+    // the explain-shaped input.
+    setDiagramEnabled(
+      next === 'explain'
+      || (next === 'custom' && nextPrompt.includes('<explain_input>'))
+    )
     setError('')
   }
 
@@ -525,6 +539,24 @@ export function CustomActionDialog({
                         : '未识别到可调节的思考能力，可重新自动识别。'}
                     </span>
                   )}
+                </div>
+              )}
+
+              {kind !== 'ask' && (
+                <div className="field action-diagram-settings">
+                  <label className="model-thinking-toggle">
+                    <input
+                      type="checkbox"
+                      role="switch"
+                      aria-label="允许 SVG 配图"
+                      checked={diagramEnabled}
+                      onChange={(event) => setDiagramEnabled(event.target.checked)}
+                    />
+                    允许 SVG 配图
+                  </label>
+                  <span className="field__hint">
+                    解释、机制、流程或对比类内容可让模型附一张 SVG；关闭后不再追加图示规则。
+                  </span>
                 </div>
               )}
 

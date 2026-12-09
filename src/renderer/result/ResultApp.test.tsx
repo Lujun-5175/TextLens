@@ -568,13 +568,13 @@ describe('ResultApp window interactions', () => {
     const { api, container, continueAction } = await renderResult()
     const resultWindow = container.querySelector<HTMLElement>('.result-window')!
     const footer = container.querySelector<HTMLElement>('.result-footer')!
-    const footerActions = container.querySelector<HTMLElement>('.result-actions')!
+    const inlineActions = container.querySelector<HTMLElement>('.result-turn__actions--assistant')!
 
     expect(container.querySelector('.result-header .translation-route')).toBeInTheDocument()
     expect(container.querySelector('.result-header .result-status')).not.toBeInTheDocument()
     expect(container.querySelector('.result-header')).not.toHaveTextContent('已完成')
     expect(resultWindow.style.getPropertyValue('--result-font-size')).toBe('18px')
-    expect(screen.getByRole('button', { name: '重试' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '重试' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: '复制' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '置顶结果窗口' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '关闭结果窗口' })).toBeInTheDocument()
@@ -588,11 +588,11 @@ describe('ResultApp window interactions', () => {
     expect(footer.querySelector('.result-footer-row')?.firstElementChild).toHaveClass(
       'result-composer'
     )
-    // Retry, copy and insert-back: all footer controls share one style.
-    expect([...footerActions.children]).toHaveLength(3)
-    for (const control of footerActions.children) {
-      expect(control).toHaveClass('result-footer-button')
-    }
+    // Copy lives under the answer now, Ask-style; retry is only an error
+    // recovery control and the old footer action row is gone.
+    expect([...inlineActions.children]).toHaveLength(1)
+    expect(inlineActions.firstElementChild).toHaveClass('result-turn__edit')
+    expect(footer.querySelector('.result-actions')).toBeNull()
 
     const followUp = screen.getByRole('textbox', { name: '继续提问' })
     fireEvent.change(followUp, { target: { value: '继续解释这一段' } })
@@ -607,12 +607,7 @@ describe('ResultApp window interactions', () => {
       requestId: 'request-followup', requestGeneration: 2,
       content: '继续解释的答案', lastSequence: 6, lastContentSequence: 5
     })))
-    await waitFor(() => expect(screen.getByRole('button', { name: '重试' })).not.toBeDisabled())
-
-    fireEvent.click(screen.getByRole('button', { name: '重试' }))
-    await waitFor(() => {
-      expect(api.retryAction).toHaveBeenCalledWith('session-1', undefined)
-    })
+    await waitFor(() => expect(screen.getByText('继续解释的答案')).toBeInTheDocument())
 
     fireEvent.change(screen.getByRole('combobox', { name: '翻译目标语言' }), {
       target: { value: 'en-US' }
@@ -717,6 +712,25 @@ describe('ResultApp window interactions', () => {
       expect(api.copyText).toHaveBeenCalledWith('可选择的结果')
     })
     expect(await screen.findByRole('button', { name: '已复制' })).toBeInTheDocument()
+  })
+
+  it('edits the original source and reruns the same result window', async () => {
+    const editResultSource = vi.fn().mockResolvedValue({
+      accepted: true,
+      requestId: 'request-edit'
+    })
+    await renderResult(completedSession, settingsWithFontSize(), { editResultSource })
+
+    fireEvent.click(screen.getByRole('button', { name: '编辑原文' }))
+    const editor = screen.getByRole('textbox', { name: '编辑原文' })
+    expect(editor).toHaveValue('hello')
+    fireEvent.change(editor, { target: { value: 'hello edited' } })
+    fireEvent.click(screen.getByRole('button', { name: '重新生成' }))
+
+    await waitFor(() => {
+      expect(editResultSource).toHaveBeenCalledWith('session-1', 'hello edited')
+    })
+    expect(screen.queryByRole('textbox', { name: '编辑原文' })).not.toBeInTheDocument()
   })
 
   it('submits with Enter from the ask composer using the current session', async () => {
@@ -1608,9 +1622,9 @@ describe('ResultApp window interactions', () => {
       contentScalarCount: 0
     }
     const first = await renderResult(streaming)
-    expect(screen.getByRole('button', { name: '停止' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '停止生成' })).toBeInTheDocument()
     expect(screen.getByText('正在等待模型响应…')).toBeInTheDocument()
-    expect(screen.queryByRole('textbox', { name: '继续提问' })).not.toBeInTheDocument()
+    expect(screen.getByRole('textbox', { name: '继续提问' })).toBeDisabled()
     first.unmount()
 
     vi.resetModules()
@@ -1695,7 +1709,8 @@ describe('ResultApp in-place Ask conversation switching', () => {
     providerId: 'openai-compatible',
     modelId: 'model-1',
     turnCount: 2,
-    hasImages: false
+    hasImages: false,
+    pinned: false
   }
 
   it('loads a stored conversation in place and clears the old draft', async () => {
@@ -1774,6 +1789,22 @@ describe('ResultApp in-place Ask conversation switching', () => {
       expect(resetAskConversation).toHaveBeenCalledWith('session-1')
     })
     expect(screen.queryByText('旧答案')).not.toBeInTheDocument()
+  })
+
+  it('keeps the Ask history control in the window action cluster', async () => {
+    const initial = resultSnapshot({
+      actionId: 'ask-ai',
+      content: '',
+      contentScalarCount: 0,
+      transcript: []
+    })
+    const { container } = await renderResult(initial, settingsWithFontSize())
+    const actions = container.querySelector('.result-window-actions')
+    expect(actions).not.toBeNull()
+    expect(actions?.querySelector('[aria-label="历史对话"]')).not.toBeNull()
+    expect(
+      container.querySelector('.result-heading')?.querySelector('[aria-label="历史对话"]')
+    ).toBeNull()
   })
 
   it('withdraws a failed question into the composer for editing', async () => {

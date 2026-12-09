@@ -508,6 +508,7 @@ describe('Tauri renderer bridge', () => {
         sourceText: 'source text',
         content: 'answer',
         usage: { inputTokens: 3, outputTokens: 5, totalTokens: 8 },
+        pinned: false,
         truncated: true
       }
     ])

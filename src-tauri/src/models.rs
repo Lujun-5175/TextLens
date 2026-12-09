@@ -821,6 +821,11 @@ pub struct ActionDefinition {
     /// Present on AI actions; omitted when Off so local action JSON stays strict-compatible.
     #[serde(default, skip_serializing_if = "is_thinking_mode_off")]
     pub thinking_mode: ThinkingMode,
+    /// Explicit override for the per-action SVG diagram contract. Missing
+    /// keeps the historical defaults: Explain draws, an explain-shaped custom
+    /// action draws, everything else does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagram_enabled: Option<bool>,
 }
 
 impl ActionDefinition {
@@ -834,6 +839,21 @@ impl ActionDefinition {
 
     pub fn model_id(&self) -> Option<&str> {
         self.model_id.as_deref()
+    }
+
+    /// Whether the request builder should append the editable SVG diagram
+    /// rules. An explicit value wins; without one, Explain keeps its old
+    /// behavior and custom actions that already use the explain-shaped
+    /// `<explain_input>` prompt opt in. Ask has its own seed path.
+    pub fn diagram_enabled(&self) -> bool {
+        self.diagram_enabled.unwrap_or_else(|| {
+            self.kind == ActionKind::Explain
+                || (self.kind == ActionKind::Custom
+                    && self
+                        .prompt
+                        .as_deref()
+                        .is_some_and(|prompt| prompt.contains("<explain_input>")))
+        })
     }
 }
 
@@ -1275,6 +1295,7 @@ impl Default for AppSettings {
             model_id: Some(String::new()),
             search_engine_id: None,
             thinking_mode: ThinkingMode::Off,
+            diagram_enabled: None,
         };
         Self {
             version: SETTINGS_VERSION,
@@ -1331,6 +1352,7 @@ impl Default for AppSettings {
                     model_id: None,
                     search_engine_id: Some(DEFAULT_ACTIVE_SEARCH_ENGINE_ID.to_owned()),
                     thinking_mode: ThinkingMode::Off,
+                    diagram_enabled: None,
                 },
                 ActionDefinition {
                     id: "copy".to_owned(),
@@ -1344,6 +1366,7 @@ impl Default for AppSettings {
                     model_id: None,
                     search_engine_id: None,
                     thinking_mode: ThinkingMode::Off,
+                    diagram_enabled: None,
                 },
                 ai(
                     "refine",

@@ -33,7 +33,9 @@ import {
   ChevronDown,
   CircleAlert,
   Copy,
+  Download,
   Eraser,
+  ExternalLink,
   Eye,
   EyeOff,
   GripVertical,
@@ -41,6 +43,7 @@ import {
   LoaderCircle,
   LockKeyhole,
   Pencil,
+  Pin,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -866,6 +869,61 @@ export function SettingsApp(): JSX.Element {
     }
   }
 
+  const openHistoryEntry = async (entry: ResultHistoryEntry): Promise<void> => {
+    const open = window.textLens.openResultHistory
+    if (!open) {
+      setBanner({ kind: 'error', text: '当前版本不支持打开历史结果' })
+      return
+    }
+    setHistoryBusyId(entry.id)
+    try {
+      await open(entry.id)
+      setBanner({ kind: 'success', text: '已在新窗口打开历史结果' })
+    } catch (error) {
+      setBanner({ kind: 'error', text: getErrorMessage(error, '无法打开历史结果') })
+    } finally {
+      setHistoryBusyId(null)
+    }
+  }
+
+  const toggleHistoryPinned = async (entry: ResultHistoryEntry): Promise<void> => {
+    const setPinned = window.textLens.setResultHistoryPinned
+    if (!setPinned) {
+      setBanner({ kind: 'error', text: '当前版本不支持置顶历史结果' })
+      return
+    }
+    setHistoryBusyId(entry.id)
+    try {
+      const updated = await setPinned(entry.id, !entry.pinned)
+      setHistoryEntries((current) =>
+        current.map((item) => item.id === updated.id ? updated : item)
+      )
+      await loadHistory()
+      setBanner({ kind: 'success', text: updated.pinned ? '已置顶历史结果' : '已取消置顶' })
+    } catch (error) {
+      setBanner({ kind: 'error', text: getErrorMessage(error, '无法更新置顶状态') })
+    } finally {
+      setHistoryBusyId(null)
+    }
+  }
+
+  const exportHistoryEntry = async (entry: ResultHistoryEntry): Promise<void> => {
+    const exportEntry = window.textLens.exportResultHistoryEntry
+    if (!exportEntry) {
+      setBanner({ kind: 'error', text: '当前版本不支持导出历史结果' })
+      return
+    }
+    setHistoryBusyId(entry.id)
+    try {
+      const path = await exportEntry(entry.id)
+      setBanner({ kind: 'success', text: `已导出到 ${path}` })
+    } catch (error) {
+      setBanner({ kind: 'error', text: getErrorMessage(error, '无法导出历史结果') })
+    } finally {
+      setHistoryBusyId(null)
+    }
+  }
+
   const deleteHistoryEntry = async (entry: ResultHistoryEntry): Promise<void> => {
     const remove = window.textLens.deleteResultHistoryEntry
     if (!remove) return
@@ -1516,14 +1574,16 @@ export function SettingsApp(): JSX.Element {
         providerId: value.providerId ?? '',
         modelId: value.modelId ?? '',
         prompt: value.prompt ?? '',
-        thinkingMode: value.thinkingMode ?? 'off'
+        thinkingMode: value.thinkingMode ?? 'off',
+        diagramEnabled: value.diagramEnabled
       } as ActionDefinition)) {
         candidate = {
           ...base,
           providerId: value.providerId ?? '',
           modelId: value.modelId ?? '',
           prompt: value.prompt ?? '',
-          thinkingMode: value.thinkingMode ?? 'off'
+          thinkingMode: value.thinkingMode ?? 'off',
+          diagramEnabled: value.diagramEnabled
         } as ActionDefinition
       } else if (value.kind === 'search') {
         candidate = {
@@ -2331,6 +2391,8 @@ export function SettingsApp(): JSX.Element {
             <ul className="history-list">
               {filteredHistory.map((entry) => {
                 const expanded = historyExpandedIds.has(entry.id)
+                const actionKind = draft?.actions.find((action) => action.id === entry.actionId)?.kind
+                const askWithoutQuestion = actionKind === 'ask' && !entry.question
                 return (
                   <li className="history-item" key={entry.id}>
                     <div className="history-item__header">
@@ -2354,12 +2416,48 @@ export function SettingsApp(): JSX.Element {
                       </button>
                       <div className="history-item__actions">
                         <button
+                          className={`icon-button ${entry.pinned ? 'is-pinned' : ''}`}
+                          type="button"
+                          aria-label={entry.pinned
+                            ? `取消置顶记录：${entry.actionName || '未命名动作'}`
+                            : `置顶记录：${entry.actionName || '未命名动作'}`}
+                          title={entry.pinned ? '取消置顶' : '置顶（不参与 200 条淘汰）'}
+                          disabled={historyBusyId === entry.id}
+                          onClick={() => void toggleHistoryPinned(entry)}
+                        >
+                          <Pin size={15} aria-hidden="true" />
+                        </button>
+                        <button
+                          className="icon-button"
+                          type="button"
+                          aria-label={`打开记录：${entry.actionName || '未命名动作'}`}
+                          title={
+                            askWithoutQuestion
+                              ? '这条早期问AI 记录缺少原始问题，无法继续对话'
+                              : '在新窗口打开，可继续追问或换模型'
+                          }
+                          disabled={historyBusyId === entry.id || askWithoutQuestion}
+                          onClick={() => void openHistoryEntry(entry)}
+                        >
+                          <ExternalLink size={15} aria-hidden="true" />
+                        </button>
+                        <button
                           className="icon-button"
                           type="button"
                           aria-label={`复制记录：${entry.actionName || '未命名动作'}`}
                           onClick={() => void copyHistoryEntry(entry)}
                         >
                           <Copy size={15} aria-hidden="true" />
+                        </button>
+                        <button
+                          className="icon-button"
+                          type="button"
+                          aria-label={`导出记录：${entry.actionName || '未命名动作'}`}
+                          title="导出为 Markdown"
+                          disabled={historyBusyId === entry.id}
+                          onClick={() => void exportHistoryEntry(entry)}
+                        >
+                          <Download size={15} aria-hidden="true" />
                         </button>
                         <button
                           className="icon-button"

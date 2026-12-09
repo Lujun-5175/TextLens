@@ -21,7 +21,6 @@ import {
   ChevronDown,
   CircleAlert,
   Copy,
-  CornerDownLeft,
   ArrowUp,
   LoaderCircle,
   Minus,
@@ -66,7 +65,6 @@ import {
   beginAssistantTurn,
   isAskAction,
   reconcileTranscriptContent,
-  transcriptToPlainText,
   type TranscriptTurn
 } from './conversationTranscript'
 import { ContextRing } from './ContextRing'
@@ -519,34 +517,6 @@ function ResultContentFrame({
   )
 }
 
-function ResultCopyButton({
-  isAsk,
-  hasTurns,
-  copyComplete,
-  onCopy
-}: {
-  isAsk: boolean
-  hasTurns: boolean
-  copyComplete: boolean
-  onCopy(): void
-}): JSX.Element {
-  const hasContent = useResultField((state) => state.content.length > 0)
-  const canCopy = hasContent || (isAsk && hasTurns)
-
-  return (
-    <button
-      className={`result-footer-button ${copyComplete ? 'result-footer-button--done' : ''}`}
-      type="button"
-      disabled={!canCopy}
-      onClick={onCopy}
-      title={canCopy ? '复制结果到剪贴板' : '生成完成后可复制'}
-    >
-      {copyComplete ? <Check size={14} /> : <Copy size={14} />}
-      {copyComplete ? '已复制' : '复制'}
-    </button>
-  )
-}
-
 export interface ResultAppProps {
   bootstrap?: ResultSessionBootstrap | null
 }
@@ -618,6 +588,9 @@ function ResultSessionApp({
   const previousStatusRef = useRef<ResultState['status'] | null>(null)
   const [copyComplete, setCopyComplete] = useState(false)
   const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null)
+  const [editingSource, setEditingSource] = useState(false)
+  const [sourceDraft, setSourceDraft] = useState('')
+  const [sourceSaving, setSourceSaving] = useState(false)
   const [followUpQuestion, setFollowUpQuestion] = useState('')
   const [attachments, setAttachments] = useState<AttachmentDraft[]>([])
   // Names are numbered for the life of the window and never reused, so a chip
@@ -687,9 +660,10 @@ function ResultSessionApp({
   // response is actively streaming.
   const isAiAction = action !== undefined && isAiActionDefinition(action)
   const showFollowUp = isAiAction && status !== 'streaming'
-  // The ask composer stays on screen while an answer streams: that is where
-  // the stop control lives, and hiding the field makes the window feel dead.
-  const askComposerVisible = isAsk && isAiAction && (showFollowUp || status === 'streaming')
+  // Every AI result window keeps its composer on screen while an answer
+  // streams: that is where the stop control lives, and hiding the field makes
+  // the window feel dead. Ask and the other actions share this one bar.
+  const composerVisible = isAiAction && (showFollowUp || status === 'streaming')
   const followUpDisabled =
     followUpSubmitting || preparingRequestId !== null || retrying || retracting ||
     status === 'streaming' ||
@@ -1033,33 +1007,36 @@ function ResultSessionApp({
     }
   }, [turns])
 
-  const reinsert = useCallback(async (): Promise<void> => {
-    flushPendingActionEvents('reinsert')
-    const latest = getActionEventSnapshot()
-    const completeTurns = reconcileTranscriptContent(
-      latest.transcript ?? turns, latest.content, latest.status === 'streaming',
-      latest.requestId, latest.contentScalarCount
-    )
-    const content = isAsk && completeTurns.length > 0
-      ? transcriptToPlainText(completeTurns)
-      : latest.content
-    if (!content) return
-    if (!window.textLens.reinsertResult) {
-      setCommandMessage('当前版本不支持插入原文，请使用复制')
+  const saveSourceEdit = useCallback(async (): Promise<void> => {
+    if (!sourceDraft.trim()) {
+      setCommandMessage('原文不能为空')
       return
     }
+    const edit = window.textLens.editResultSource
+    if (!edit) {
+      setCommandMessage('当前版本不支持编辑原文')
+      return
+    }
+    setSourceSaving(true)
     setCommandMessage('')
     try {
-      const outcome = await window.textLens.reinsertResult(sessionId, content)
-      setCommandMessage(
-        outcome === 'pasted'
-          ? '已插入到原应用'
-          : '已复制到剪贴板；若未自动插入，请回到原应用按 Ctrl+V'
-      )
+      const result = await edit(sessionId, sourceDraft)
+      if (!result.accepted) {
+        setCommandMessage(result.message)
+        return
+      }
+      // The native session also replaced its source; mirror it locally so the
+      // panel and the translation route do not keep showing the old text.
+      setSession((current) => current
+        ? { ...current, selection: { ...current.selection, text: sourceDraft } }
+        : current)
+      setEditingSource(false)
     } catch (error) {
-      setCommandMessage(getErrorMessage(error, '插入原文失败'))
+      setCommandMessage(getErrorMessage(error, '无法重新生成'))
+    } finally {
+      setSourceSaving(false)
     }
-  }, [isAsk, sessionId, turns])
+  }, [sessionId, sourceDraft])
 
   const addPastedImages = useCallback(async (files: File[]): Promise<void> => {
     const images = files.filter((file) => file.type.startsWith('image/'))
@@ -1152,6 +1129,18 @@ function ResultSessionApp({
     }
     if (conversationSwitchBlocked()) return
     const snapshot = await window.textLens.loadAskConversation(sessionId, conversationId)
+    adoptConversationSnapshot(snapshot, snapshot.transcript ?? [])
+  }, [adoptConversationSnapshot, conversationSwitchBlocked, sessionId])
+
+  const restoreArchivedConversation = useCallback(async (conversationId: string): Promise<void> => {
+    if (!window.textLens.restoreArchivedAskConversation) {
+      throw new Error('当前版本不支持恢复归档对话')
+    }
+    if (conversationSwitchBlocked()) return
+    const snapshot = await window.textLens.restoreArchivedAskConversation(
+      sessionId,
+      conversationId
+    )
     adoptConversationSnapshot(snapshot, snapshot.transcript ?? [])
   }, [adoptConversationSnapshot, conversationSwitchBlocked, sessionId])
 
@@ -1846,6 +1835,8 @@ function ResultSessionApp({
   // source text to fold away, and the prompts must not promise context the
   // model was never given.
   const hasSourceText = (selection?.text.trim().length ?? 0) > 0
+  // A restored history entry has no source window, so "paste back" would only
+  // overwrite the clipboard and then fail. Keep the honest copy path instead.
   const translationRoute = useMemo(() => {
     if (action?.kind !== 'translate' || !selection || !settings) return null
     const detected = detectTranslationLanguage(selection.text)
@@ -2055,18 +2046,19 @@ function ResultSessionApp({
                   : ''}
               </span>
             )}
-            {isAsk && (
-              <AskHistoryMenu
-                onOpenConversation={loadStoredConversation}
-                onNewConversation={startNewConversation}
-                onExportConversation={exportStoredConversation}
-                onExportAll={exportAllStoredConversations}
-                onOpenArchive={openStoredConversationArchive}
-              />
-            )}
           </div>
         </div>
         <div className="result-window-actions" data-no-drag>
+          {isAsk && (
+            <AskHistoryMenu
+              onOpenConversation={loadStoredConversation}
+              onRestoreArchivedConversation={restoreArchivedConversation}
+              onNewConversation={startNewConversation}
+              onExportConversation={exportStoredConversation}
+              onExportAll={exportAllStoredConversations}
+              onOpenArchive={openStoredConversationArchive}
+            />
+          )}
           {window.textLens.openSettings && (
             <button
               className="icon-button result-settings"
@@ -2127,7 +2119,56 @@ function ResultSessionApp({
                 <span>{showOriginal ? '隐藏原文' : '显示原文'}</span>
                 <ChevronDown size={14} className={showOriginal ? 'is-expanded' : ''} />
               </button>
-              {showOriginal && <div className="result-original__content">{selection.text}</div>}
+              {!isAsk && !editingSource && (
+                <button
+                  className="result-original__edit"
+                  type="button"
+                  aria-label="编辑原文"
+                  title="编辑原文并重新生成"
+                  disabled={sourceSaving || status === 'streaming' || requestInFlight}
+                  onClick={() => {
+                    setSourceDraft(selection.text)
+                    setShowOriginal(true)
+                    setEditingSource(true)
+                  }}
+                >
+                  <Pencil size={13} aria-hidden="true" />
+                </button>
+              )}
+              {showOriginal && (
+                editingSource ? (
+                  <div className="result-source-editor">
+                    <textarea
+                      className="result-source-editor__input"
+                      aria-label="编辑原文"
+                      value={sourceDraft}
+                      maxLength={20_000}
+                      rows={4}
+                      onChange={(event) => setSourceDraft(event.target.value)}
+                    />
+                    <div className="result-source-editor__actions">
+                      <button
+                        className="result-source-editor__save"
+                        type="button"
+                        disabled={sourceSaving || !sourceDraft.trim()}
+                        onClick={() => void saveSourceEdit()}
+                      >
+                        {sourceSaving ? '重新生成中…' : '重新生成'}
+                      </button>
+                      <button
+                        className="result-source-editor__cancel"
+                        type="button"
+                        disabled={sourceSaving}
+                        onClick={() => setEditingSource(false)}
+                      >
+                        取消
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="result-original__content">{selection.text}</div>
+                )
+              )}
             </section>
           )}
 
@@ -2304,6 +2345,33 @@ function ResultSessionApp({
             <div className="result-inline-notice" role="status">{generationNotice}</div>
           )}
           {status === 'cancelled' && <div className="result-inline-notice" role="status">本次生成已停止。已生成的内容仍可复制，也可以继续提问。</div>}
+          {!isAsk && status !== 'streaming' && (hasContent || status === 'error') && (
+            <div className="result-turn__actions result-turn__actions--assistant">
+              {hasContent && (
+                <button
+                  className="result-turn__edit"
+                  type="button"
+                  aria-label={copyComplete ? '已复制' : '复制'}
+                  title="复制结果到剪贴板"
+                  onClick={() => void copy()}
+                >
+                  {copyComplete ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                </button>
+              )}
+              {status === 'error' && (
+                <button
+                  className="result-turn__edit"
+                  type="button"
+                  aria-label="重试"
+                  title={settingsChangedSinceError ? '设置已更改，可重新发起' : '重新发送上一次请求'}
+                  disabled={retrying || followUpSubmitting || preparingRequestId !== null || !requestId || (!retryable && !settingsChangedSinceError)}
+                  onClick={() => void retry()}
+                >
+                  <RefreshCw size={14} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          )}
           </>
         )}
       </ResultContentFrame>
@@ -2319,12 +2387,12 @@ function ResultSessionApp({
       {commandMessage && <div className="result-command-error" role="alert">{commandMessage}</div>}
 
       <footer
-        className={`result-footer ${isAsk ? 'result-footer--ask' : ''} ${
-          askComposerVisible || showFollowUp ? '' : 'result-footer--actions-only'
+        className={`result-footer ${isAiAction ? 'result-footer--ai' : ''} ${
+          composerVisible ? '' : 'result-footer--actions-only'
         }`}
       >
         <div className="result-footer-row">
-          {(isAsk ? askComposerVisible : showFollowUp) && (
+          {composerVisible && (
             // Every AI result window shares one footer: a composer with a send
             // button, then the same icon+label actions in the same order.
             <div
@@ -2432,56 +2500,6 @@ function ResultSessionApp({
               </div>
             </div>
           )}
-          {/* No 关闭 here for any window: the header ✕ is the single close
-              affordance. 插入原文 only exists when there is a source app. */}
-          <div className="result-actions">
-            {/* Ask windows stop and retry from the composer itself: the arrow
-                becomes a stop square while a request runs, and a failed or
-                stopped question is edited with the pencil. The footer keeps
-                only copy actions there. Other actions still need these. */}
-            {!isAsk && (status === 'streaming' ? (
-              <button
-                className="result-footer-button result-footer-button--stop"
-                type="button"
-                onClick={() => void cancel()}
-                title="停止本次生成"
-              >
-                <Square size={13} fill="currentColor" />
-                停止
-              </button>
-            ) : (
-              <button
-                className="result-footer-button"
-                type="button"
-                disabled={retrying || followUpSubmitting || preparingRequestId !== null || !requestId || (status === 'error' && !retryable && !settingsChangedSinceError)}
-                onClick={() => void retry()}
-                title={settingsChangedSinceError ? '设置已更改，可重新发起' : '重新发送上一次请求'}
-              >
-                <RefreshCw size={14} />
-                重试
-              </button>
-            ))}
-            {!isAsk && (
-              <ResultCopyButton
-                isAsk={isAsk}
-                hasTurns={hasTurns}
-                copyComplete={copyComplete}
-                onCopy={() => void copy()}
-              />
-            )}
-            {hasSourceText && (
-              <button
-                className="result-footer-button"
-                type="button"
-                disabled={retrying || followUpSubmitting || preparingRequestId !== null || !requestId || status === 'streaming'}
-                onClick={() => void reinsert()}
-                title="把结果粘贴回选中文字所在的应用（会覆盖剪贴板）"
-              >
-                <CornerDownLeft size={14} />
-                插入原文
-              </button>
-            )}
-          </div>
         </div>
       </footer>
     </main>

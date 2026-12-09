@@ -25,6 +25,27 @@ describe('convertListMarkers', () => {
 })
 
 describe('normalizeMarkdownSource', () => {
+  it('wraps a raw inline SVG block in a fence so the figure renders', () => {
+    const input =
+      '可以，画成流程图会更直观： <svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="4" /></svg>\n后续说明。'
+    const out = normalizeMarkdownSource(input)
+    expect(out).toContain('```svg')
+    expect(out).toContain('<svg viewBox="0 0 10 10">')
+    expect(out).toContain('</svg>\n```')
+  })
+
+  it('leaves a raw SVG sample inside a fenced code block alone', () => {
+    const input = '```html\n<svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="4" /></svg>\n```'
+    const out = normalizeMarkdownSource(input)
+    expect(out).not.toContain('```svg')
+  })
+
+  it('leaves an unclosed raw SVG alone instead of fencing half a figure', () => {
+    const input = '说明 <svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="4" />'
+    const out = normalizeMarkdownSource(input)
+    expect(out).not.toContain('```svg')
+  })
+
   it('splits sentence-ended single newlines into paragraphs', () => {
     const input = '第一段完整内容。\n第二段完整内容。'
     expect(normalizeMarkdownSource(input)).toBe('第一段完整内容。\n\n第二段完整内容。')

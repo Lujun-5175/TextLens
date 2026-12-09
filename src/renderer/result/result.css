@@ -618,6 +618,63 @@ body,
   transform: rotate(180deg);
 }
 
+.result-original__edit {
+  margin-left: 4px;
+}
+
+.result-source-editor {
+  margin-top: 5px;
+}
+
+.result-source-editor__input {
+  width: 100%;
+  min-height: 88px;
+  padding: 9px 10px;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-sm);
+  line-height: 1.55;
+  resize: vertical;
+  background: var(--surface-muted);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  outline: none;
+}
+
+.result-source-editor__input:focus-visible {
+  border-color: var(--accent);
+}
+
+.result-source-editor__actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+  margin-top: 6px;
+}
+
+.result-source-editor__save,
+.result-source-editor__cancel {
+  height: 28px;
+  padding: 0 10px;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  cursor: pointer;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.result-source-editor__save {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+.result-source-editor__save:disabled,
+.result-source-editor__cancel:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
 .result-original__content {
   max-height: 150px;
   padding: 9px 10px;
@@ -1524,9 +1581,21 @@ body,
   min-width: 0;
 }
 
-/* Ask threads and their composer share one 720px reading column. */
-.result-footer--ask .result-footer-row {
+/* Every AI thread and its composer share one 720px reading column. */
+.result-footer--ai .result-footer-row {
   max-width: 720px;
+  margin: 0 auto;
+}
+
+/* The composer gets the full row; secondary actions wrap underneath it
+   instead of squeezing the input. */
+.result-footer--ai .result-composer {
+  flex-basis: 100%;
+}
+
+.result-footer--ai .result-actions {
+  flex: 1 1 100%;
+  justify-content: center;
   margin: 0 auto;
 }
 
@@ -1845,11 +1914,11 @@ body,
   filter: brightness(0.92);
 }
 
-/* Ask sessions are a conversation: the input is the primary control, not a
+/* Every AI result is a conversation: the input is the primary control, not a
    hover affordance. A hover-only input in a window that opens empty reads as a
    broken window, so the bar stays visible and clickable at rest. Both rules
    carry an extra class to outrank the hover/touch rules above. */
-.result-footer.result-footer--ask {
+.result-footer.result-footer--ai {
   flex-wrap: wrap;
   justify-content: center;
   /* Same gutters as the content area so the composer lines up with the
@@ -1863,7 +1932,7 @@ body,
   box-shadow: var(--shadow-sm);
 }
 
-.result-footer.result-footer--ask > * {
+.result-footer.result-footer--ai > * {
   pointer-events: auto;
 }
 
@@ -2141,9 +2210,9 @@ body,
 }
 
 .result-history__menu {
-  /* Viewport-anchored, not trigger-anchored: the trigger sits in the middle
-     of the heading and a 300px panel opening leftward from it was clipped by
-     the window edge. Fixed to the top-right always fits. */
+  /* Viewport-anchored, not trigger-anchored: the trigger now lives in the
+     right-hand action cluster, but a 300px panel opening leftward would still
+     be clipped by the window edge. Fixed to the top-right always fits. */
   position: fixed;
   top: 36px;
   right: 8px;
@@ -2228,8 +2297,79 @@ body,
   opacity: 0.55;
 }
 
-.result-history__open--static {
+.result-history__search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  color: var(--text-tertiary);
+  border-bottom: 1px solid var(--border);
+}
+
+.result-history__search-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 7px;
+  color: var(--text);
+  font-size: var(--text-xs);
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  outline: none;
+}
+
+.result-history__search-input:focus-visible {
+  border-color: var(--accent);
+}
+
+.result-history__rename {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.result-history__rename-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 7px;
+  color: var(--text);
+  font-size: var(--text-xs);
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  outline: none;
+}
+
+.result-history__rename-input:focus-visible {
+  border-color: var(--accent);
+}
+
+.result-history__rename-save,
+.result-history__rename-cancel {
+  flex: 0 0 auto;
+  height: 26px;
+  padding: 0 8px;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  cursor: pointer;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.result-history__rename-save {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+.result-history__rename-save:disabled,
+.result-history__rename-cancel:disabled {
   cursor: default;
+  opacity: 0.45;
 }
 
 .result-history__title {
@@ -2250,7 +2390,9 @@ body,
 }
 
 .result-history__export,
-.result-history__delete {
+.result-history__delete,
+.result-history__pin,
+.result-history__rename-trigger {
   flex: 0 0 auto;
   width: 30px;
   color: var(--text-tertiary);
@@ -2261,9 +2403,21 @@ body,
 }
 
 .result-history__export:hover,
-.result-history__export:focus-visible {
+.result-history__export:focus-visible,
+.result-history__pin:hover,
+.result-history__pin:focus-visible,
+.result-history__rename-trigger:hover,
+.result-history__rename-trigger:focus-visible {
   color: var(--accent);
   background: var(--surface-muted);
+}
+
+.result-history__pin.is-pinned {
+  color: var(--accent);
+}
+
+.result-history__pin.is-pinned svg {
+  transform: rotate(45deg);
 }
 
 .result-history__delete:hover,
@@ -2273,7 +2427,9 @@ body,
 }
 
 .result-history__export:disabled,
-.result-history__delete:disabled {
+.result-history__delete:disabled,
+.result-history__pin:disabled,
+.result-history__rename-trigger:disabled {
   cursor: default;
   opacity: 0.45;
 }

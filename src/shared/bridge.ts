@@ -157,6 +157,8 @@ export interface WindowTextLensApi {
     sessionId?: string,
     options?: ActionRetryOptions
   ): Promise<RunActionResult>
+  /** Result window only: replace the original selection and rerun the action. */
+  editResultSource?(sessionId: string, sourceText: string): Promise<RunActionResult>
   continueAction?(
     sessionId: string,
     question: string,
@@ -177,6 +179,12 @@ export interface WindowTextLensApi {
   listResultHistory?(limit?: number): Promise<ResultHistoryEntry[]>
   /** Settings window only: delete one stored result; false when already gone. */
   deleteResultHistoryEntry?(id: string): Promise<boolean>
+  /** Settings window only: open one stored result in a result window. */
+  openResultHistory?(id: string): Promise<string>
+  /** Settings window only: pin or unpin one stored result. */
+  setResultHistoryPinned?(id: string, pinned: boolean): Promise<ResultHistoryEntry>
+  /** Settings window only: export one stored result as Markdown. */
+  exportResultHistoryEntry?(id: string): Promise<string>
   /** Settings window only: copy one stored result to the system clipboard. */
   copyResultHistoryEntry?(id: string): Promise<void>
   /** Settings window only: delete every stored result. */
@@ -201,6 +209,15 @@ export interface WindowTextLensApi {
   openAskArchive?(): Promise<void>
   /** Result window only: switch the current window to a stored conversation. */
   loadAskConversation?(sessionId: string, conversationId: string): Promise<ResultSessionSnapshot>
+  /** Result window only: restore an archived conversation, then load it. */
+  restoreArchivedAskConversation?(
+    sessionId: string,
+    conversationId: string
+  ): Promise<ResultSessionSnapshot>
+  /** Result window only: rename a stored Ask conversation. */
+  renameAskConversation?(id: string, title: string): Promise<AskConversationSummary>
+  /** Result window only: pin or unpin a stored Ask conversation. */
+  setAskConversationPinned?(id: string, pinned: boolean): Promise<AskConversationSummary>
   /** Result window only: clear this window back to a fresh conversation. */
   resetAskConversation?(sessionId: string): Promise<ResultSessionSnapshot>
   /** Result window only: withdraw the last question into the composer. */

@@ -565,6 +565,19 @@ fn restored_ask_selection(text: String, cursor: WindowPoint) -> CurrentSelection
     selection
 }
 
+/// Same idea for a stored single result: the source text drives the "显示原文"
+/// panel, but there is no source app to paste back into.
+fn restored_result_selection(text: String, cursor: WindowPoint) -> CurrentSelection {
+    let mut selection = blank_ask_selection(cursor);
+    selection.id = format!("restored-result-{}", Uuid::new_v4());
+    selection.payload.text = text;
+    selection.payload.source_app = SourceApplication {
+        bundle_id: String::new(),
+        name: "历史结果".to_owned(),
+    };
+    selection
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum SelectionDismissal {
     Stale,
@@ -713,6 +726,9 @@ enum ResultSessionStart {
     /// Same as `OpenAsk`, but the session was opened without any selection
     /// text (floating orb) and must not claim or clear a live toolbar selection.
     OpenBlankAsk,
+    /// Open one completed answer from the local result history. The session is
+    /// seeded without a network request; continue/retry use the normal path.
+    OpenStoredResult(crate::actions::StoredResult),
 }
 
 fn compose_result_ready_snapshot(
@@ -1869,6 +1885,25 @@ impl RuntimeState {
         )
     }
 
+    fn create_history_result_session(
+        &self,
+        app: &AppHandle,
+        action_id: &str,
+        action_name: &str,
+        cursor: WindowPoint,
+        stored: crate::actions::StoredResult,
+    ) -> Result<(String, String, ResultRevealReceiver), String> {
+        let selection = restored_result_selection(stored.source_text.clone(), cursor);
+        self.create_result_session_with(
+            app,
+            action_id,
+            action_name,
+            selection,
+            cursor,
+            ResultSessionStart::OpenStoredResult(stored),
+        )
+    }
+
     fn create_result_session_with(
         &self,
         app: &AppHandle,
@@ -1919,19 +1954,44 @@ impl RuntimeState {
 
         // `execute` starts DNS/TLS/model work immediately and overlaps with
         // window creation. `open_ask` only seeds context without network.
-        let request_id = match start {
-            ResultSessionStart::Execute => self
-                .actions
-                .execute(app, request)
-                .map_err(|error| error.to_string())?,
-            ResultSessionStart::OpenAsk => self
-                .actions
-                .open_ask(app, request)
-                .map_err(|error| error.to_string())?,
-            ResultSessionStart::OpenBlankAsk => self
-                .actions
-                .open_ask_blank(app, request)
-                .map_err(|error| error.to_string())?,
+        let (request_id, from_history) = match start {
+            ResultSessionStart::Execute => (
+                self.actions
+                    .execute(app, request)
+                    .map_err(|error| error.to_string())?,
+                false,
+            ),
+            ResultSessionStart::OpenAsk => (
+                self.actions
+                    .open_ask(app, request)
+                    .map_err(|error| error.to_string())?,
+                false,
+            ),
+            ResultSessionStart::OpenBlankAsk => (
+                self.actions
+                    .open_ask_blank(app, request)
+                    .map_err(|error| error.to_string())?,
+                false,
+            ),
+            ResultSessionStart::OpenStoredResult(stored) => (
+                self.actions
+                    .open_stored_result(request, stored)
+                    .map_err(|error| error.to_string())?
+                    .0,
+                true,
+            ),
+        };
+
+        // An Ask answer opened from result history has no Ask record yet.
+        // Fingerprint the seeded thread so closing it untouched does not
+        // create one; the first new committed turn changes the fingerprint and
+        // earns a new record.
+        let restored_history_fingerprint = if from_history {
+            self.actions
+                .ask_conversation_snapshot(&session_id)
+                .map(|snapshot| history_fingerprint(&snapshot.messages))
+        } else {
+            None
         };
 
         // A new unpinned result replaces every existing unpinned one.
@@ -1991,13 +2051,17 @@ impl RuntimeState {
                 pinned: result.default_pinned,
                 dismiss_mode: result_dismiss_mode,
                 action_taken_over: false,
-                history_request_id: None,
-                request_log_id: None,
+                // A history-opened session already has its stored entry; do
+                // not append a duplicate when the window closes.
+                history_request_id: from_history.then(|| request_id.clone()),
+                // Opening local history is not a provider request; keep the
+                // audit log honest by claiming the slot without writing one.
+                request_log_id: from_history.then(|| request_id.clone()),
                 history_id: None,
                 history_deleted: false,
                 history_retracted: false,
                 history_baseline: None,
-                history_fingerprint: None,
+                history_fingerprint: restored_history_fingerprint,
             },
         );
         let (reveal_sender, reveal_receiver) = oneshot::channel();
@@ -4259,15 +4323,12 @@ fn restore_history_binding(state: &RuntimeState, session_id: &str, previous: Opt
 
 /// Switches the current Ask window to a stored conversation in place. No
 /// window is created, so there is no reveal/focus handshake to lose.
-#[tauri::command]
-pub fn load_ask_conversation(
-    app: AppHandle,
-    window: WebviewWindow,
-    state: State<'_, RuntimeState>,
-    session_id: String,
-    conversation_id: String,
+fn load_ask_conversation_into(
+    app: &AppHandle,
+    state: &RuntimeState,
+    session_id: &str,
+    conversation_id: &str,
 ) -> Result<ResultSessionSnapshot, String> {
-    ensure_result_caller(&window, &session_id)?;
     let config_dir = app
         .path()
         .app_config_dir()
@@ -4278,20 +4339,19 @@ pub fn load_ask_conversation(
     // check, and the later save would overwrite the other's new turns.
     let previous_history_id = {
         let mut sessions = state.result_sessions.lock();
-        if !sessions.contains_key(&session_id) {
+        if !sessions.contains_key(session_id) {
             return Err("结果会话已结束".to_owned());
         }
-        if history_lease_holder(&sessions, &session_id, &conversation_id).is_some() {
+        if history_lease_holder(&sessions, session_id, conversation_id).is_some() {
             return Err("这个对话已在另一个窗口打开".to_owned());
         }
-        let meta = sessions.get_mut(&session_id).expect("checked above");
+        let meta = sessions.get_mut(session_id).expect("checked above");
         let previous = meta.history_id.take();
-        meta.history_id = Some(conversation_id.clone());
+        meta.history_id = Some(conversation_id.to_owned());
         previous
     };
-    let Some((record, turns)) = crate::ask_history::load_for_restore(&root, &conversation_id)
-    else {
-        restore_history_binding(&state, &session_id, previous_history_id);
+    let Some((record, turns)) = crate::ask_history::load_for_restore(&root, conversation_id) else {
+        restore_history_binding(state, session_id, previous_history_id);
         return Err("对话不存在或已损坏".to_owned());
     };
     let restored = RestoredAskConversation {
@@ -4301,10 +4361,10 @@ pub fn load_ask_conversation(
         source_text: record.source_text.clone(),
         turns,
     };
-    let (snapshot, route) = match state.actions.load_ask_conversation(&session_id, restored) {
+    let (snapshot, route) = match state.actions.load_ask_conversation(session_id, restored) {
         Ok(loaded) => loaded,
         Err(error) => {
-            restore_history_binding(&state, &session_id, previous_history_id);
+            restore_history_binding(state, session_id, previous_history_id);
             return Err(error.to_string());
         }
     };
@@ -4312,12 +4372,12 @@ pub fn load_ask_conversation(
     // it, so closing an untouched restored window writes nothing.
     let fingerprint = state
         .actions
-        .ask_conversation_snapshot(&session_id)
+        .ask_conversation_snapshot(session_id)
         .map(|snapshot| history_fingerprint(&snapshot.messages));
     let meta = {
         let mut sessions = state.result_sessions.lock();
         let meta = sessions
-            .get_mut(&session_id)
+            .get_mut(session_id)
             .ok_or_else(|| "结果会话已结束".to_owned())?;
         meta.history_id = Some(record.id.clone());
         meta.history_request_id = None;
@@ -4330,7 +4390,7 @@ pub fn load_ask_conversation(
     };
     let width = state
         .windows
-        .toolbar_max_width(&app, selection_toolbar_anchor(&meta.selection.payload).0);
+        .toolbar_max_width(app, selection_toolbar_anchor(&meta.selection.payload).0);
     let ack = ResultReadyAck {
         session_id: snapshot.session_id.clone(),
         session_generation: snapshot.session_generation,
@@ -4348,6 +4408,137 @@ pub fn load_ask_conversation(
         },
         width,
     ))
+}
+
+/// Switches the current Ask window to a stored conversation in place. No
+/// window is created, so there is no reveal/focus handshake to lose.
+#[tauri::command]
+pub fn load_ask_conversation(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, RuntimeState>,
+    session_id: String,
+    conversation_id: String,
+) -> Result<ResultSessionSnapshot, String> {
+    ensure_result_caller(&window, &session_id)?;
+    load_ask_conversation_into(&app, &state, &session_id, &conversation_id)
+}
+
+/// Moves an archived conversation back into the live store, then loads it into
+/// the current window. If the load fails the record stays live (and visible),
+/// rather than disappearing from both lists.
+#[tauri::command]
+pub fn restore_archived_ask_conversation(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, RuntimeState>,
+    session_id: String,
+    conversation_id: String,
+) -> Result<ResultSessionSnapshot, String> {
+    ensure_result_caller(&window, &session_id)?;
+    let config_dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|error| error.to_string())?;
+    let root = crate::ask_history::store_root(&config_dir);
+    crate::ask_history::restore_archived(&root, &conversation_id)?;
+    load_ask_conversation_into(&app, &state, &session_id, &conversation_id)
+}
+
+/// Renames one stored Ask conversation. Result-window only: the history
+/// popover owns this action and the settings window has no Ask list.
+#[tauri::command]
+pub fn rename_ask_conversation(
+    app: AppHandle,
+    window: WebviewWindow,
+    id: String,
+    title: String,
+) -> Result<crate::ask_history::AskConversationSummary, String> {
+    ensure_result_window(&window)?;
+    let config_dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|error| error.to_string())?;
+    let root = crate::ask_history::store_root(&config_dir);
+    crate::ask_history::rename(&root, &id, &title)
+}
+
+/// Pins or unpins one stored Ask conversation. Pinned records survive the
+/// live-store count/image budget.
+#[tauri::command]
+pub fn set_ask_conversation_pinned(
+    app: AppHandle,
+    window: WebviewWindow,
+    id: String,
+    pinned: bool,
+) -> Result<crate::ask_history::AskConversationSummary, String> {
+    ensure_result_window(&window)?;
+    let config_dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|error| error.to_string())?;
+    let root = crate::ask_history::store_root(&config_dir);
+    crate::ask_history::set_pinned(&root, &id, pinned)
+}
+
+/// Opens one stored result in a new result window. Only the settings window
+/// may call this; the answer itself comes from local history and no provider
+/// request is made.
+#[tauri::command]
+pub fn open_result_history(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, RuntimeState>,
+    entry_id: String,
+) -> Result<String, String> {
+    ensure_settings_caller(&window)?;
+    let path = crate::result_history::history_path(&app)?;
+    let Some(entry) = crate::result_history::find_entry(&path, &entry_id)
+        .map_err(|error| format!("无法读取历史记录：{error}"))?
+    else {
+        return Err("历史记录不存在或已损坏".to_owned());
+    };
+    let settings = state.settings.get_settings();
+    let Some(action) = settings
+        .actions
+        .iter()
+        .find(|action| action.id == entry.action_id)
+    else {
+        return Err("这条历史对应的动作已删除，无法打开".to_owned());
+    };
+    if !action.enabled {
+        return Err("这条历史对应的动作已停用，启用后再打开".to_owned());
+    }
+    if !action.kind.is_ai() {
+        return Err("这条历史不是 AI 结果".to_owned());
+    }
+    if action.kind == crate::models::ActionKind::Ask
+        && entry
+            .question
+            .as_deref()
+            .is_none_or(|question| question.trim().is_empty())
+    {
+        return Err("这条早期问AI 记录缺少原始问题，请在结果窗的「历史对话」中打开".to_owned());
+    }
+    let anchor = blank_ask_selection(WindowPoint { x: 0.0, y: 0.0 });
+    let cursor = action_result_cursor(&app, None, &anchor.payload);
+    let action_id = action.id.clone();
+    let action_name = action.name.clone();
+    let stored = crate::actions::StoredResult {
+        source_text: entry.source_text,
+        content: entry.content,
+        provider_id: entry.provider_id,
+        model_id: entry.model_id,
+        question: entry.question,
+        usage: entry.usage.map(|usage| crate::openai_protocol::TokenUsage {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            total_tokens: usage.total_tokens,
+        }),
+    };
+    let (session_id, _request_id, _reveal) =
+        state.create_history_result_session(&app, &action_id, &action_name, cursor, stored)?;
+    Ok(session_id)
 }
 
 /// Wraps a snapshot produced by an in-place switch (load/reset/retract) the
@@ -4533,6 +4724,13 @@ fn record_completed_history(
             model_id,
             source_text,
             content: begin.snapshot.content.clone(),
+            question: begin
+                .snapshot
+                .transcript
+                .iter()
+                .rev()
+                .find(|turn| turn.role == crate::models::TranscriptRole::User)
+                .map(|turn| turn.content.clone()),
             usage: begin.usage,
         },
     );
@@ -4739,6 +4937,8 @@ fn record_ask_history(app: &AppHandle, state: &RuntimeState, session_id: &str) {
         ask_system: snapshot.ask_system,
         source_text: snapshot.source_text,
         usage,
+        custom_title: None,
+        pinned: false,
         turns,
     };
     if let Err(error) = crate::ask_history::save(
@@ -5243,6 +5443,44 @@ pub fn retry_action(
             Some(request_id),
         )),
         Err(error) => follow_up_error_result(error),
+    }
+}
+
+/// Edits the original selection of a one-shot result and reruns it. The
+/// window's source panel and the result session must stay on the same text,
+/// so the meta copy is restored if the native retry is refused.
+#[tauri::command]
+pub fn edit_result_source(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, RuntimeState>,
+    session_id: String,
+    source_text: String,
+) -> Result<RunActionResult, String> {
+    ensure_result_caller(&window, &session_id)?;
+    let previous_text = {
+        let mut sessions = state.result_sessions.lock();
+        let Some(meta) = sessions.get_mut(&session_id) else {
+            return Ok(RunActionResult::rejected("结果会话已结束"));
+        };
+        let previous = meta.selection.payload.text.clone();
+        meta.selection.payload.text = source_text.clone();
+        previous
+    };
+    match state
+        .actions
+        .update_source_and_retry(&app, &session_id, source_text)
+    {
+        Ok(request_id) => Ok(RunActionResult::accepted(
+            Some(session_id),
+            Some(request_id),
+        )),
+        Err(error) => {
+            if let Some(meta) = state.result_sessions.lock().get_mut(&session_id) {
+                meta.selection.payload.text = previous_text;
+            }
+            follow_up_error_result(error)
+        }
     }
 }
 

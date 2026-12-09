@@ -20,6 +20,7 @@ function historyEntry(overrides: Partial<ResultHistoryEntry> = {}): ResultHistor
     sourceText: 'alpha source',
     content: '第一行结论\n第二行细节',
     usage: { totalTokens: 42 },
+    pinned: false,
     ...overrides
   }
 }
@@ -29,6 +30,9 @@ interface HistoryBridge {
   listResultHistory: ReturnType<typeof vi.fn>
   deleteResultHistoryEntry: ReturnType<typeof vi.fn>
   copyResultHistoryEntry: ReturnType<typeof vi.fn>
+  openResultHistory: ReturnType<typeof vi.fn>
+  setResultHistoryPinned: ReturnType<typeof vi.fn>
+  exportResultHistoryEntry: ReturnType<typeof vi.fn>
   clearResultHistory: ReturnType<typeof vi.fn>
   copyText: ReturnType<typeof vi.fn>
 }
@@ -37,6 +41,11 @@ function installHistoryBridge(entries: ResultHistoryEntry[] = []): HistoryBridge
   const listResultHistory = vi.fn(async () => entries)
   const deleteResultHistoryEntry = vi.fn(async () => true)
   const copyResultHistoryEntry = vi.fn(async () => undefined)
+  const openResultHistory = vi.fn(async () => 'session-1')
+  const setResultHistoryPinned = vi.fn(async (_id: string, pinned: boolean) =>
+    historyEntry({ pinned })
+  )
+  const exportResultHistoryEntry = vi.fn(async () => 'C:/Downloads/TextLens-result-export/result-entry-2')
   const clearResultHistory = vi.fn(async () => undefined)
   const copyText = vi.fn(async () => undefined)
   const api = {
@@ -55,6 +64,9 @@ function installHistoryBridge(entries: ResultHistoryEntry[] = []): HistoryBridge
     listResultHistory,
     deleteResultHistoryEntry,
     copyResultHistoryEntry,
+    openResultHistory,
+    setResultHistoryPinned,
+    exportResultHistoryEntry,
     clearResultHistory,
     copyText
   } as unknown as WindowTextLensApi
@@ -64,6 +76,9 @@ function installHistoryBridge(entries: ResultHistoryEntry[] = []): HistoryBridge
     listResultHistory,
     deleteResultHistoryEntry,
     copyResultHistoryEntry,
+    openResultHistory,
+    setResultHistoryPinned,
+    exportResultHistoryEntry,
     clearResultHistory,
     copyText
   }
@@ -185,6 +200,42 @@ describe('SettingsApp result history', () => {
     )
     // The settings window never falls back to the result-window-only command.
     expect(bridge.copyText).not.toHaveBeenCalled()
+  })
+
+  it('opens a stored result in a result window', async () => {
+    const bridge = installHistoryBridge([historyEntry()])
+    render(<SettingsApp />)
+    await openHistorySection()
+    await screen.findByText('第一行结论')
+
+    fireEvent.click(screen.getByRole('button', { name: '打开记录：翻译' }))
+
+    await waitFor(() => expect(bridge.openResultHistory).toHaveBeenCalledWith('entry-2'))
+    expect(await screen.findByText('已在新窗口打开历史结果')).toBeInTheDocument()
+  })
+
+  it('pins a stored result so it survives the ring', async () => {
+    const bridge = installHistoryBridge([historyEntry()])
+    render(<SettingsApp />)
+    await openHistorySection()
+    await screen.findByText('第一行结论')
+
+    fireEvent.click(screen.getByRole('button', { name: '置顶记录：翻译' }))
+
+    await waitFor(() => expect(bridge.setResultHistoryPinned).toHaveBeenCalledWith('entry-2', true))
+    expect(await screen.findByText('已置顶历史结果')).toBeInTheDocument()
+  })
+
+  it('exports a stored result as markdown', async () => {
+    const bridge = installHistoryBridge([historyEntry()])
+    render(<SettingsApp />)
+    await openHistorySection()
+    await screen.findByText('第一行结论')
+
+    fireEvent.click(screen.getByRole('button', { name: '导出记录：翻译' }))
+
+    await waitFor(() => expect(bridge.exportResultHistoryEntry).toHaveBeenCalledWith('entry-2'))
+    expect(await screen.findByText(/已导出到/)).toBeInTheDocument()
   })
 
   it('deletes a single entry through the native command', async () => {

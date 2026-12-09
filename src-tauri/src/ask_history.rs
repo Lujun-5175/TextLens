@@ -92,7 +92,16 @@ pub(crate) struct AskConversation {
     /// conversation can show the real context size instead of re-estimating.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
+    /// A user title. Empty/missing falls back to the generated `title`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_title: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
     pub turns: Vec<StoredAskTurn>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -106,6 +115,7 @@ pub struct AskConversationSummary {
     pub model_id: String,
     pub turn_count: usize,
     pub has_images: bool,
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +153,69 @@ fn archive_conversation(root: &Path, id: &str, source: &Path) -> Result<(), Stri
     fs::rename(source, &destination).map_err(|error| format!("无法归档对话：{error}"))
 }
 
+/// Moves one archived conversation back into the live store and refreshes its
+/// timestamp, so the restored record is the newest and the next trim does not
+/// immediately evict it again. The caller can then load it normally.
+pub(crate) fn restore_archived(root: &Path, id: &str) -> Result<(), String> {
+    let _guard = ASK_HISTORY_LOCK.lock();
+    let id = validated_id(id).ok_or_else(|| "对话标识无效".to_owned())?;
+    let source = archive_root_for_store(root).join(&id);
+    if !source.is_dir() {
+        return Err("归档对话不存在".to_owned());
+    }
+    fs::create_dir_all(root).map_err(|error| format!("无法创建历史目录：{error}"))?;
+    let destination = root.join(&id);
+    if destination.exists() {
+        return Err("该对话已在历史中".to_owned());
+    }
+    fs::rename(&source, &destination).map_err(|error| format!("无法恢复归档对话：{error}"))?;
+    if let Some(mut record) = read_record(&destination) {
+        record.updated_at = crate::request_log::now_iso8601();
+        write_record(&destination, &record)?;
+    }
+    trim_store(root, &id);
+    Ok(())
+}
+
+/// Renames one live conversation. An empty title clears the override and lets
+/// the generated first-question title return.
+pub(crate) fn rename(root: &Path, id: &str, title: &str) -> Result<AskConversationSummary, String> {
+    let _guard = ASK_HISTORY_LOCK.lock();
+    let id = validated_id(id).ok_or_else(|| "对话标识无效".to_owned())?;
+    let title = title.trim();
+    if title.chars().count() > MAX_TITLE_CHARS {
+        return Err(format!("标题最多包含 {MAX_TITLE_CHARS} 个字符"));
+    }
+    let directory = root.join(&id);
+    let Some(mut record) = read_record(&directory) else {
+        return Err("对话不存在或已损坏".to_owned());
+    };
+    record.custom_title = (!title.is_empty()).then(|| title.to_owned());
+    write_record(&directory, &record)?;
+    Ok(summary_for(&record))
+}
+
+/// Pins or unpins one live conversation. Pinned records never take part in
+/// eviction; unpinning refreshes `updated_at` so the record does not fall out
+/// of the live list immediately.
+pub(crate) fn set_pinned(
+    root: &Path,
+    id: &str,
+    pinned: bool,
+) -> Result<AskConversationSummary, String> {
+    let _guard = ASK_HISTORY_LOCK.lock();
+    let id = validated_id(id).ok_or_else(|| "对话标识无效".to_owned())?;
+    let directory = root.join(&id);
+    let Some(mut record) = read_record(&directory) else {
+        return Err("对话不存在或已损坏".to_owned());
+    };
+    record.pinned = pinned;
+    record.updated_at = crate::request_log::now_iso8601();
+    write_record(&directory, &record)?;
+    trim_store(root, &id);
+    Ok(summary_for(&record))
+}
+
 /// Saves one conversation, writing any new attachment bytes beside it. Returns
 /// `Ok(())` for a conversation with no turns (nothing worth listing).
 pub(crate) fn save(
@@ -167,6 +240,12 @@ pub(crate) fn save(
         // exact provider count instead of erasing it.
         if record.usage.is_none() {
             record.usage = existing.usage.clone();
+        }
+        // Pin/rename are metadata edits; a conversation save must not clear
+        // them just because the runtime built a fresh record.
+        record.pinned = existing.pinned;
+        if record.custom_title.is_none() {
+            record.custom_title = existing.custom_title.clone();
         }
     }
     if record.created_at.is_empty() {
@@ -299,8 +378,20 @@ pub(crate) fn list(root: &Path) -> Vec<AskConversationSummary> {
         summaries.push(summary_for(&record));
     }
     summaries.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
-    summaries.truncate(ASK_HISTORY_LIMIT);
-    summaries
+    // Pinned conversations are always listed; the cap applies only to the
+    // unpinned tail so pinning cannot silently push a conversation out.
+    let mut pinned: Vec<AskConversationSummary> = summaries
+        .iter()
+        .filter(|summary| summary.pinned)
+        .cloned()
+        .collect();
+    let unpinned: Vec<AskConversationSummary> = summaries
+        .into_iter()
+        .filter(|summary| !summary.pinned)
+        .take(ASK_HISTORY_LIMIT)
+        .collect();
+    pinned.extend(unpinned);
+    pinned
 }
 
 /// Lists every archived conversation newest-first. The archive is already
@@ -326,13 +417,18 @@ pub(crate) fn list_archive(root: &Path) -> Vec<AskConversationSummary> {
 fn summary_for(record: &AskConversation) -> AskConversationSummary {
     AskConversationSummary {
         id: record.id.clone(),
-        title: record.title.clone(),
+        title: record
+            .custom_title
+            .clone()
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| record.title.clone()),
         created_at: record.created_at.clone(),
         updated_at: record.updated_at.clone(),
         provider_id: record.provider_id.clone(),
         model_id: record.model_id.clone(),
         turn_count: record.turns.len(),
         has_images: record.turns.iter().any(|turn| !turn.images.is_empty()),
+        pinned: record.pinned,
     }
 }
 
@@ -680,7 +776,7 @@ fn trim_store(root: &Path, keep_id: &str) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
-    let mut conversations: Vec<(String, String, PathBuf, u64)> = Vec::new();
+    let mut conversations: Vec<(String, String, PathBuf, u64, bool)> = Vec::new();
     for entry in entries.flatten() {
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
@@ -689,24 +785,32 @@ fn trim_store(root: &Path, keep_id: &str) {
             continue;
         };
         let image_bytes = directory_image_bytes(&entry.path());
-        conversations.push((record.id, record.updated_at, entry.path(), image_bytes));
+        conversations.push((
+            record.id,
+            record.updated_at,
+            entry.path(),
+            image_bytes,
+            record.pinned,
+        ));
     }
     conversations.sort_by(|left, right| left.1.cmp(&right.1));
 
     let mut total_images: u64 = conversations.iter().map(|entry| entry.3).sum();
-    let mut count = conversations.len();
-    for (id, _, path, image_bytes) in &conversations {
-        if id == keep_id {
+    let mut unpinned_count = conversations.iter().filter(|entry| !entry.4).count();
+    for (id, _, path, image_bytes, pinned) in &conversations {
+        // Pinning is the user's explicit "keep this" signal; the cap and the
+        // image budget only apply to the unpinned tail.
+        if *pinned || id == keep_id {
             continue;
         }
-        if count <= ASK_HISTORY_LIMIT && total_images <= MAX_STORE_IMAGE_BYTES {
+        if unpinned_count <= ASK_HISTORY_LIMIT && total_images <= MAX_STORE_IMAGE_BYTES {
             break;
         }
         // Never destroy an evicted conversation: move it to the sibling
         // archive. A failed move leaves it in the live store, which is safer
         // than silently losing it.
         if archive_conversation(root, id, path).is_ok() {
-            count -= 1;
+            unpinned_count -= 1;
             total_images = total_images.saturating_sub(*image_bytes);
         }
     }
@@ -841,6 +945,8 @@ mod tests {
             ask_system: "selection seed".to_owned(),
             source_text: "selected text".to_owned(),
             usage: None,
+            custom_title: None,
+            pinned: false,
             turns: vec![
                 StoredAskTurn {
                     role: "user".to_owned(),
@@ -1167,6 +1273,75 @@ mod tests {
         assert!(!delete_archived(&root, "a1").unwrap());
         assert!(!archive_root(directory.path()).join("a1").exists());
         assert!(root.join("a1").join(RECORD_FILE).exists());
+    }
+
+    #[test]
+    fn restore_moves_an_archived_conversation_back_to_the_live_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = store_root(directory.path());
+        let id = "77777777-7777-7777-7777-777777777777";
+        save(
+            &root,
+            conversation(id, "恢复我"),
+            &[vec![image("截图 1")], Vec::new()],
+        )
+        .unwrap();
+        archive_conversation(&root, id, &root.join(id)).unwrap();
+
+        assert!(list(&root).is_empty());
+        assert_eq!(list_archive(&root).len(), 1);
+
+        restore_archived(&root, id).unwrap();
+
+        assert!(list_archive(&root).is_empty());
+        let restored = load_one(&root, id).unwrap();
+        assert_eq!(restored.turns[0].content, "恢复我");
+        assert!(!restored.turns[0].images.is_empty());
+        assert!(!restored.updated_at.is_empty());
+        assert!(restore_archived(&root, id).is_err());
+    }
+
+    #[test]
+    fn rename_overrides_the_generated_title_and_keeps_the_turns() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = store_root(directory.path());
+        let id = "88888888-8888-8888-8888-888888888888";
+        save(
+            &root,
+            conversation(id, "原来的问题"),
+            &[Vec::new(), Vec::new()],
+        )
+        .unwrap();
+
+        let renamed = rename(&root, id, "  新标题  ").unwrap();
+        assert_eq!(renamed.title, "新标题");
+        let record = load_one(&root, id).unwrap();
+        assert_eq!(record.custom_title.as_deref(), Some("新标题"));
+        assert_eq!(record.turns[0].content, "原来的问题");
+
+        let cleared = rename(&root, id, "").unwrap();
+        assert_eq!(cleared.title, "原来的问题");
+        assert!(load_one(&root, id).unwrap().custom_title.is_none());
+    }
+
+    #[test]
+    fn pinned_conversations_survive_the_live_store_trim() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = store_root(directory.path());
+        fs::create_dir_all(&root).unwrap();
+        for index in 1..=5 {
+            let id = format!("pin-{index}");
+            let mut record = conversation(&id, &format!("问题{index}"));
+            record.updated_at = format!("2026-01-0{index}T00:00:00Z");
+            record.pinned = index == 1;
+            write_record(&root.join(&id), &record).unwrap();
+        }
+
+        trim_store(&root, "pin-5");
+
+        assert!(root.join("pin-1").exists());
+        assert!(!root.join("pin-2").exists());
+        assert!(root.join("pin-5").exists());
     }
 
     #[test]

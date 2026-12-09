@@ -79,8 +79,15 @@ pub(crate) struct ResultHistoryEntry {
     pub model_id: String,
     pub source_text: String,
     pub content: String,
+    /// The user question that produced this answer, when the action was Ask.
+    /// Older records predate this field and cannot be reopened as a
+    /// conversation, but they still display and export normally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<HistoryUsage>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
 }
@@ -99,6 +106,7 @@ pub(crate) struct NewResultHistoryEntry {
     pub model_id: String,
     pub source_text: String,
     pub content: String,
+    pub question: Option<String>,
     pub usage: Option<TokenUsage>,
 }
 
@@ -130,7 +138,9 @@ pub(crate) fn build_entry(
         model_id: new.model_id,
         source_text: source_text.to_owned(),
         content: content.to_owned(),
+        question: new.question,
         usage: new.usage.map(HistoryUsage::from),
+        pinned: false,
         truncated: content_truncated || source_truncated,
     }
 }
@@ -223,12 +233,42 @@ pub(crate) fn read_entries(path: &Path) -> io::Result<HistoryRead> {
     })
 }
 
-/// Newest-first window of at most `limit` entries.
+/// Newest-first window of at most `limit` unpinned entries, preceded by every
+/// pinned entry. The ring applies to the unpinned tail so pinning keeps a
+/// result available.
 pub(crate) fn list_recent(path: &Path, limit: usize) -> io::Result<Vec<ResultHistoryEntry>> {
     let mut entries = read_entries(path)?.entries;
     entries.reverse();
-    entries.truncate(limit);
-    Ok(entries)
+    let mut pinned: Vec<ResultHistoryEntry> = entries
+        .iter()
+        .filter(|entry| entry.pinned)
+        .cloned()
+        .collect();
+    let unpinned: Vec<ResultHistoryEntry> = entries
+        .into_iter()
+        .filter(|entry| !entry.pinned)
+        .take(limit)
+        .collect();
+    pinned.extend(unpinned);
+    Ok(pinned)
+}
+
+/// Pins or unpins one stored result. Pinned entries never count against the
+/// 200-entry ring.
+pub(crate) fn set_pinned(
+    path: &Path,
+    id: &str,
+    pinned: bool,
+) -> io::Result<Option<ResultHistoryEntry>> {
+    let _guard = HISTORY_IO_LOCK.lock();
+    let mut entries = read_entries(path)?.entries;
+    let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) else {
+        return Ok(None);
+    };
+    entry.pinned = pinned;
+    let updated = entry.clone();
+    write_entries_atomically(path, &entries)?;
+    Ok(Some(updated))
 }
 
 fn parent_of(path: &Path) -> Option<&Path> {
@@ -278,11 +318,25 @@ fn write_entries_atomically(path: &Path, entries: &[ResultHistoryEntry]) -> io::
 
 fn append_locked(path: &Path, entry: ResultHistoryEntry) -> io::Result<()> {
     let existing = read_entries(path)?.entries;
-    if existing.len() >= RESULT_HISTORY_LIMIT {
+    let unpinned_existing = existing.iter().filter(|entry| !entry.pinned).count();
+    if unpinned_existing >= RESULT_HISTORY_LIMIT {
         let mut entries = existing;
         entries.push(entry);
-        let drop_count = entries.len() - RESULT_HISTORY_LIMIT;
-        entries.drain(..drop_count);
+        let mut drop_count = entries
+            .iter()
+            .filter(|entry| !entry.pinned)
+            .count()
+            .saturating_sub(RESULT_HISTORY_LIMIT);
+        if drop_count > 0 {
+            entries.retain(|entry| {
+                if !entry.pinned && drop_count > 0 {
+                    drop_count -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         return write_entries_atomically(path, &entries);
     }
     if let Some(parent) = parent_of(path) {
@@ -351,6 +405,71 @@ pub(crate) fn find_entry(path: &Path, id: &str) -> io::Result<Option<ResultHisto
         .entries
         .into_iter()
         .find(|entry| entry.id == id))
+}
+
+/// Writes one stored result as a Markdown folder and returns its path.
+pub(crate) fn export_entry(path: &Path, id: &str, destination: &Path) -> Result<PathBuf, String> {
+    let entry = find_entry(path, id)
+        .map_err(|error| format!("无法读取历史记录：{error}"))?
+        .ok_or_else(|| "历史记录不存在或已损坏".to_owned())?;
+    fs::create_dir_all(destination).map_err(|error| format!("无法创建导出目录：{error}"))?;
+    let mut folder = destination.join(format!("result-{}", entry.id));
+    let mut suffix = 2;
+    while folder.exists() {
+        folder = destination.join(format!("result-{}-{suffix}", entry.id));
+        suffix += 1;
+    }
+    fs::create_dir_all(&folder).map_err(|error| format!("无法创建导出目录：{error}"))?;
+
+    let action_name = if entry.action_name.trim().is_empty() {
+        "AI 结果"
+    } else {
+        entry.action_name.as_str()
+    };
+    let provider = if entry.provider_id.trim().is_empty() {
+        "未记录"
+    } else {
+        entry.provider_id.as_str()
+    };
+    let model = if entry.model_id.trim().is_empty() {
+        "未记录"
+    } else {
+        entry.model_id.as_str()
+    };
+    let mut markdown = String::new();
+    markdown.push_str(&format!("# {action_name} · {}\n\n", entry.created_at));
+    markdown.push_str(&format!("- 服务商：{provider}\n"));
+    markdown.push_str(&format!("- 模型：{model}\n"));
+    if let Some(usage) = &entry.usage {
+        let mut counts = format!("{} tokens", usage.total_tokens);
+        if let (Some(input), Some(output)) = (usage.input_tokens, usage.output_tokens) {
+            counts.push_str(&format!("（输入 {input} · 输出 {output}）"));
+        }
+        markdown.push_str(&format!("- 用量：{counts}\n"));
+    }
+    if let Some(question) = entry
+        .question
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        markdown.push_str("\n## 问题\n\n");
+        markdown.push_str(question.trim());
+        markdown.push('\n');
+    }
+    if !entry.source_text.trim().is_empty() {
+        markdown.push_str("\n## 原文\n\n");
+        markdown.push_str(entry.source_text.trim());
+        markdown.push('\n');
+    }
+    markdown.push_str("\n## 回答\n\n");
+    markdown.push_str(entry.content.trim());
+    markdown.push('\n');
+    if entry.truncated {
+        markdown.push_str("\n> 回答或原文过长，导出的是本机保存的截断版本。\n");
+    }
+    fs::write(folder.join("result.md"), markdown)
+        .map_err(|error| format!("无法写入导出文件：{error}"))?;
+    Ok(folder)
 }
 
 /// `%APPDATA%/com.local.textlens/results.jsonl` on Windows (the same directory
@@ -452,6 +571,56 @@ pub async fn copy_result_history_entry(
     crate::clipboard::write_text(&entry.content)
 }
 
+/// Pins or unpins one result. The settings window owns this control.
+#[tauri::command]
+pub async fn set_result_history_pinned(
+    app: AppHandle,
+    window: WebviewWindow,
+    id: String,
+    pinned: bool,
+) -> Result<ResultHistoryEntry, String> {
+    ensure_settings_caller(&window)?;
+    let id = id.trim().to_owned();
+    if id.is_empty() || id.len() > 128 {
+        return Err("历史记录标识无效".to_owned());
+    }
+    let path = history_path(&app)?;
+    tauri::async_runtime::spawn_blocking(move || set_pinned(&path, &id, pinned))
+        .await
+        .map_err(|error| format!("历史记录任务调度失败：{error}"))?
+        .map_err(|error| format!("无法更新置顶状态：{error}"))?
+        .ok_or_else(|| "历史记录不存在或已被删除".to_owned())
+}
+
+/// Exports one result as Markdown into the Downloads folder.
+#[tauri::command]
+pub async fn export_result_history_entry(
+    app: AppHandle,
+    window: WebviewWindow,
+    id: String,
+) -> Result<String, String> {
+    ensure_settings_caller(&window)?;
+    let id = id.trim().to_owned();
+    if id.is_empty() || id.len() > 128 {
+        return Err("历史记录标识无效".to_owned());
+    }
+    let path = history_path(&app)?;
+    let base = app
+        .path()
+        .download_dir()
+        .map(|directory| directory.join("TextLens-result-export"))
+        .or_else(|_| {
+            app.path()
+                .app_config_dir()
+                .map(|directory| directory.join("result-export"))
+        })
+        .map_err(|error| format!("无法定位导出目录：{error}"))?;
+    tauri::async_runtime::spawn_blocking(move || export_entry(&path, &id, &base))
+        .await
+        .map_err(|error| format!("历史记录任务调度失败：{error}"))?
+        .map(|path| path.display().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,6 +634,7 @@ mod tests {
             model_id: "model-1".to_owned(),
             source_text: "source text".to_owned(),
             content: content.to_owned(),
+            question: None,
             usage: Some(TokenUsage {
                 input_tokens: Some(12),
                 output_tokens: Some(34),
@@ -651,6 +821,66 @@ mod tests {
             "second"
         );
         assert!(find_entry(&path, "missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn keeps_an_optional_question_and_reads_old_records_without_one() {
+        let mut new = sample("answer");
+        new.question = Some("question".to_owned());
+        let entry = build_entry(new, "entry-1".to_owned(), "2026-01-01T00:00:00Z".to_owned());
+        assert_eq!(entry.question.as_deref(), Some("question"));
+
+        let mut legacy = serde_json::to_value(&entry).unwrap();
+        legacy.as_object_mut().unwrap().remove("question");
+        let parsed: ResultHistoryEntry = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.question, None);
+    }
+
+    #[test]
+    fn pinned_entries_are_listed_first_and_survive_the_ring() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("results.jsonl");
+        let pinned = append_generated(&path, sample("keep me")).unwrap();
+        set_pinned(&path, &pinned.id, true).unwrap().unwrap();
+        for index in 0..RESULT_HISTORY_LIMIT + 5 {
+            append_generated(&path, sample(&format!("answer {index}"))).unwrap();
+        }
+
+        let listed = list_recent(&path, RESULT_HISTORY_LIMIT).unwrap();
+        assert_eq!(
+            listed.first().map(|entry| entry.id.as_str()),
+            Some(pinned.id.as_str())
+        );
+        assert!(listed.iter().any(|entry| entry.id == pinned.id));
+        assert_eq!(
+            listed.iter().filter(|entry| !entry.pinned).count(),
+            RESULT_HISTORY_LIMIT
+        );
+
+        set_pinned(&path, &pinned.id, false).unwrap().unwrap();
+        let unpinned = list_recent(&path, RESULT_HISTORY_LIMIT).unwrap();
+        assert!(!unpinned.iter().any(|entry| entry.id == pinned.id));
+    }
+
+    #[test]
+    fn exports_one_entry_as_markdown() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("results.jsonl");
+        let mut new = sample("回答正文");
+        new.question = Some("原始问题".to_owned());
+        let entry = append_generated(&path, new).unwrap();
+        let destination = directory.path().join("export");
+
+        let folder = export_entry(&path, &entry.id, &destination).unwrap();
+        let markdown = fs::read_to_string(folder.join("result.md")).unwrap();
+        assert!(markdown.contains("翻译"));
+        assert!(markdown.contains("## 问题"));
+        assert!(markdown.contains("原始问题"));
+        assert!(markdown.contains("## 原文"));
+        assert!(markdown.contains("source text"));
+        assert!(markdown.contains("## 回答"));
+        assert!(markdown.contains("回答正文"));
+        assert!(markdown.contains("46 tokens"));
     }
 
     #[test]

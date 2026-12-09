@@ -167,6 +167,45 @@ describe('CustomActionDialog model + thinking', () => {
     }))
   })
 
+  it('shows the explain-shaped custom action diagram switch and saves an override', () => {
+    const action: ActionDefinition = {
+      id: 'deep-explain',
+      name: '深度解释',
+      icon: 'sparkles',
+      kind: 'custom',
+      enabled: true,
+      order: 1,
+      prompt: '解释：<explain_input>{{text}}</explain_input>',
+      providerId: 'provider-one',
+      modelId: 'model-one',
+      thinkingMode: 'off'
+    }
+    const onSave = vi.fn()
+    render(createElement(CustomActionDialog, {
+      action,
+      providers: [{
+        id: 'provider-one',
+        name: '服务商一',
+        enabled: true,
+        baseUrl: 'https://example.com/v1',
+        keyConfigured: true,
+        models: [{ id: 'model-one', name: '模型一', thinkingLevels: [] }]
+      }],
+      onCancel: vi.fn(),
+      onSave
+    }))
+
+    const toggle = screen.getByRole('switch', { name: '允许 SVG 配图' })
+    expect(toggle).toBeChecked()
+    fireEvent.click(toggle)
+    expect(toggle).not.toBeChecked()
+    fireEvent.click(screen.getByRole('button', { name: '保存修改' }))
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'custom',
+      diagramEnabled: false
+    }))
+  })
+
   it('lets a non-disableable model select off and saves the choice', () => {
     const onSave = vi.fn()
     render(createElement(CustomActionDialog, {

@@ -2401,6 +2401,14 @@ textarea.control::-webkit-scrollbar-thumb:hover,
   gap: var(--space-1);
 }
 
+.history-item__actions .icon-button.is-pinned {
+  color: var(--accent);
+}
+
+.history-item__actions .icon-button.is-pinned svg {
+  transform: rotate(45deg);
+}
+
 .history-item__detail {
   padding: 0 var(--space-4) var(--space-4);
 }

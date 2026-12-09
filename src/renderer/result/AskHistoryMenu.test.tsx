@@ -7,6 +7,7 @@ const listAskConversations = vi.fn()
 const listArchivedAskConversations = vi.fn()
 const currentAskConversation = vi.fn()
 const openConversation = vi.fn()
+const restoreArchivedConversation = vi.fn()
 const newConversation = vi.fn()
 const exportConversation = vi.fn()
 const exportAll = vi.fn()
@@ -14,6 +15,8 @@ const openArchive = vi.fn()
 const deleteAskConversation = vi.fn()
 const deleteArchivedAskConversation = vi.fn()
 const clearAskConversations = vi.fn()
+const renameAskConversation = vi.fn()
+const setAskConversationPinned = vi.fn()
 
 function item(overrides: Record<string, unknown> = {}) {
   return {
@@ -25,6 +28,7 @@ function item(overrides: Record<string, unknown> = {}) {
     modelId: 'model-1',
     turnCount: 2,
     hasImages: false,
+    pinned: false,
     ...overrides
   }
 }
@@ -37,6 +41,7 @@ beforeEach(() => {
   listArchivedAskConversations.mockResolvedValue([])
   currentAskConversation.mockResolvedValue(null)
   openConversation.mockResolvedValue(undefined)
+  restoreArchivedConversation.mockResolvedValue(undefined)
   newConversation.mockResolvedValue(undefined)
   exportConversation.mockResolvedValue('C:/Downloads/single')
   exportAll.mockResolvedValue('C:/Downloads/all')
@@ -44,13 +49,17 @@ beforeEach(() => {
   deleteAskConversation.mockResolvedValue(true)
   deleteArchivedAskConversation.mockResolvedValue(true)
   clearAskConversations.mockResolvedValue(undefined)
+  renameAskConversation.mockResolvedValue(item({ title: '新名字' }))
+  setAskConversationPinned.mockResolvedValue(item({ pinned: true }))
   window.textLens = {
     listAskConversations,
     listArchivedAskConversations,
     currentAskConversation,
     deleteAskConversation,
     deleteArchivedAskConversation,
-    clearAskConversations
+    clearAskConversations,
+    renameAskConversation,
+    setAskConversationPinned
   } as never
 })
 
@@ -62,6 +71,7 @@ function renderMenu() {
   return render(
     <AskHistoryMenu
       onOpenConversation={openConversation}
+      onRestoreArchivedConversation={restoreArchivedConversation}
       onNewConversation={newConversation}
       onExportConversation={exportConversation}
       onExportAll={exportAll}
@@ -86,6 +96,49 @@ describe('AskHistoryMenu', () => {
     await waitFor(() => {
       expect(openConversation).toHaveBeenCalledWith('conversation-1')
     })
+  })
+
+  it('filters conversations by title or model', async () => {
+    renderMenu()
+    fireEvent.click(screen.getByRole('button', { name: '历史对话' }))
+    await screen.findByText('第一问')
+
+    fireEvent.change(screen.getByRole('searchbox', { name: '搜索历史对话' }), {
+      target: { value: '第二' }
+    })
+
+    expect(screen.queryByText('第一问')).not.toBeInTheDocument()
+    expect(screen.getByText('第二问')).toBeInTheDocument()
+  })
+
+  it('pins a conversation without opening it', async () => {
+    renderMenu()
+    fireEvent.click(screen.getByRole('button', { name: '历史对话' }))
+    await screen.findByText('第一问')
+
+    fireEvent.click(screen.getByRole('button', { name: '置顶 第一问' }))
+
+    await waitFor(() => {
+      expect(setAskConversationPinned).toHaveBeenCalledWith('conversation-1', true)
+    })
+    expect(openConversation).not.toHaveBeenCalled()
+  })
+
+  it('renames a conversation from the inline editor', async () => {
+    renderMenu()
+    fireEvent.click(screen.getByRole('button', { name: '历史对话' }))
+    await screen.findByText('第一问')
+
+    fireEvent.click(screen.getByRole('button', { name: '重命名 第一问' }))
+    fireEvent.change(screen.getByRole('textbox', { name: '对话标题' }), {
+      target: { value: '新名字' }
+    })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+
+    await waitFor(() => {
+      expect(renameAskConversation).toHaveBeenCalledWith('conversation-1', '新名字')
+    })
+    expect(await screen.findByText('已重命名对话')).toBeInTheDocument()
   })
 
   it('starts a new conversation in the same window', async () => {
@@ -199,6 +252,22 @@ describe('AskHistoryMenu', () => {
       expect(screen.queryByText('旧对话')).not.toBeInTheDocument()
     })
     expect(await screen.findByText('已删除归档对话')).toBeInTheDocument()
+  })
+
+  it('restores an archived conversation into the current window', async () => {
+    listArchivedAskConversations.mockResolvedValue([
+      item({ id: 'archived-1', title: '旧对话' })
+    ])
+    renderMenu()
+    fireEvent.click(screen.getByRole('button', { name: '历史对话' }))
+    await screen.findByText('第一问')
+
+    fireEvent.click(screen.getByRole('button', { name: '归档（1）' }))
+    fireEvent.click(await screen.findByRole('button', { name: '恢复归档 旧对话' }))
+
+    await waitFor(() => {
+      expect(restoreArchivedConversation).toHaveBeenCalledWith('archived-1')
+    })
   })
 
   it('requires a second click to clear every conversation', async () => {
