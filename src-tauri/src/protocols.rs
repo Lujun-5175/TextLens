@@ -216,7 +216,22 @@ pub(crate) fn build_base_body(
                 "messages": turns,
             });
             if !system.is_empty() {
-                body["system"] = json!(system.join("\n\n"));
+                let system = system.join("\n\n");
+                // Explicit block-level breakpoint: short prompts are simply
+                // not cached by Claude (no error), and Bedrock rejects the
+                // top-level automatic form. Non-Claude models on the
+                // Anthropic protocol (DeepSeek/OpenAI-compatible gateways)
+                // keep the plain string so their gateways never see a field
+                // they may not support.
+                if model.to_ascii_lowercase().contains("claude") {
+                    body["system"] = json!([{
+                        "type": "text",
+                        "text": system,
+                        "cache_control": { "type": "ephemeral" }
+                    }]);
+                } else {
+                    body["system"] = json!(system);
+                }
             }
             body
         }
@@ -788,8 +803,20 @@ mod tests {
             "claude-sonnet-4-5",
             &messages,
         );
-        assert_eq!(anthropic["system"], "system");
+        assert_eq!(anthropic["system"][0]["type"], "text");
+        assert_eq!(anthropic["system"][0]["text"], "system");
+        assert_eq!(anthropic["system"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(anthropic["messages"][0]["role"], "user");
+
+        // DeepSeek and other non-Claude gateways on the Anthropic protocol
+        // keep the plain string; their cache is automatic and some proxies
+        // reject cache_control.
+        let deepseek = build_base_body(
+            ProviderProtocol::AnthropicMessages,
+            "deepseek-chat",
+            &messages,
+        );
+        assert_eq!(deepseek["system"], "system");
         assert_eq!(anthropic["max_tokens"], ANTHROPIC_THINKING_MAX_TOKENS);
 
         let legacy = build_base_body(
