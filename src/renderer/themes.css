@@ -1,7 +1,7 @@
-/* Appearance themes. The base tokens in styles.css define the default "warm"
-   theme; each block here overrides shared tokens for one theme. The attribute
-   is set on the document element from settings, and the settings page reuses
-   the same attribute on preview cards, so one rule set serves both.
+/* Appearance themes. The base tokens in styles.css are the warm fallback;
+   each block here overrides shared tokens for one theme. The attribute is set
+   on the document element from settings, and the settings page reuses the same
+   attribute on preview cards, so one rule set serves both.
 
    Every theme block is written as `:root[data-theme=…]` plus the bare
    attribute selector, and each appearance lives in its own media query: the
@@ -11,6 +11,35 @@
    fall through to the shared dark tokens. */
 
 @media (prefers-color-scheme: light) {
+  [data-theme='radix'],
+  :root[data-theme='radix'] {
+    --bg: #f1f0ef;
+    --surface: rgba(253, 253, 252, 0.94);
+    --surface-solid: #fdfdfc;
+    --surface-muted: #e9e8e6;
+    --surface-inset: #e2e1de;
+    --text: #21201c;
+    --text-secondary: #63635e;
+    --text-tertiary: #8d8d86;
+    --border: rgba(33, 32, 28, 0.12);
+    --border-strong: rgba(33, 32, 28, 0.2);
+    --accent: #6e56cf;
+    --accent-hover: #654dc4;
+    --accent-soft: rgba(110, 86, 207, 0.11);
+    --on-accent: #ffffff;
+    --danger: #ce2c31;
+    --danger-soft: rgba(206, 44, 49, 0.11);
+    --success: #218358;
+    --success-soft: rgba(33, 131, 88, 0.11);
+    --warning: #ab6400;
+    --warning-soft: rgba(171, 100, 0, 0.12);
+    --shadow-sm: 0 2px 10px rgba(33, 32, 28, 0.08);
+    --shadow-md: 0 8px 24px rgba(33, 32, 28, 0.11);
+    --shadow-lg: 0 18px 50px rgba(33, 32, 28, 0.15);
+    --highlight: rgba(255, 255, 255, 0.65);
+    --scrim: rgba(20, 19, 16, 0.28);
+  }
+
   [data-theme='warm'],
   :root[data-theme='warm'] {
     --bg: #f6f3ec;
@@ -126,6 +155,35 @@
 }
 
 @media (prefers-color-scheme: dark) {
+  [data-theme='radix'],
+  :root[data-theme='radix'] {
+    --bg: #111110;
+    --surface: rgba(25, 25, 24, 0.94);
+    --surface-solid: #191918;
+    --surface-muted: #222221;
+    --surface-inset: #0d0d0c;
+    --text: #eeeeec;
+    --text-secondary: #b5b3ad;
+    --text-tertiary: #7c7b74;
+    --border: rgba(238, 238, 236, 0.1);
+    --border-strong: rgba(238, 238, 236, 0.2);
+    --accent: #baa7ff;
+    --accent-hover: #cbbdff;
+    --accent-soft: rgba(186, 167, 255, 0.14);
+    --on-accent: #14121f;
+    --danger: #ff9592;
+    --danger-soft: rgba(255, 149, 146, 0.13);
+    --success: #3dd68c;
+    --success-soft: rgba(61, 214, 140, 0.13);
+    --warning: #ffca16;
+    --warning-soft: rgba(255, 202, 22, 0.14);
+    --shadow-sm: 0 2px 12px rgba(0, 0, 0, 0.25);
+    --shadow-md: 0 8px 26px rgba(0, 0, 0, 0.3);
+    --shadow-lg: 0 18px 54px rgba(0, 0, 0, 0.38);
+    --highlight: rgba(255, 255, 255, 0.045);
+    --scrim: rgba(0, 0, 0, 0.46);
+  }
+
   [data-theme='warm'],
   :root[data-theme='warm'],
   [data-theme='classic'],

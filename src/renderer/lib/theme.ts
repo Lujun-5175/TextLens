@@ -1,4 +1,4 @@
-import type { Theme } from '../../shared'
+import { DEFAULT_APPEARANCE_SETTINGS, type Theme } from '../../shared'
 
 export const THEME_STORAGE_KEY = 'textlens.theme'
 
@@ -38,4 +38,13 @@ export function storedTheme(): string | null {
   } catch {
     return null
   }
+}
+
+/**
+ * Theme to paint before the asynchronous settings read resolves. A fresh
+ * profile has nothing stored, so it starts on the current default instead of
+ * flashing the base warm tokens.
+ */
+export function initialTheme(): string {
+  return storedTheme() ?? DEFAULT_APPEARANCE_SETTINGS.theme
 }

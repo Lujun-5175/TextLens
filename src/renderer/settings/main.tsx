@@ -6,11 +6,11 @@ import '../themes.css'
 import './settings.css'
 import { installTauriBridge } from '../lib/tauriBridge'
 import { WindowErrorBoundary } from '../lib/ErrorBoundary'
-import { applyTheme, storedTheme } from '../lib/theme'
+import { applyTheme, initialTheme } from '../lib/theme'
 import { SettingsApp } from './SettingsApp'
 
 installTauriBridge()
-applyTheme(storedTheme())
+applyTheme(initialTheme())
 
 // WebView2 zooms the whole page on Ctrl+wheel. In a settings window that is
 // never wanted, and the result (everything oversized, right-hand controls cut

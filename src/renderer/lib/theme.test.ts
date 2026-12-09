@@ -1,4 +1,4 @@
-import { applyTheme, storedTheme, THEME_STORAGE_KEY } from './theme'
+import { applyTheme, initialTheme, storedTheme, THEME_STORAGE_KEY } from './theme'
 
 describe('applyTheme', () => {
   beforeEach(() => {
@@ -11,6 +11,13 @@ describe('applyTheme', () => {
     expect(document.documentElement.dataset.theme).toBe('ocean')
     expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('ocean')
     expect(storedTheme()).toBe('ocean')
+  })
+
+  it('paints the default palette on a fresh profile', () => {
+    expect(initialTheme()).toBe('radix')
+    applyTheme(initialTheme())
+    expect(document.documentElement.dataset.theme).toBe('radix')
+    expect(storedTheme()).toBe('radix')
   })
 
   it('clears the attribute for the base warm theme but still remembers it', () => {

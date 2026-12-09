@@ -3,6 +3,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { MessageCircleQuestion } from 'lucide-react'
 
 import { getErrorMessage } from '../lib/errors'
+import { applyTheme } from '../lib/theme'
 
 /**
  * Pointer travel that turns a press into a window drag, in CSS pixels measured
@@ -65,6 +66,27 @@ export function BallApp() {
       disposed = true
       unlisten?.()
       if (saveTimer !== undefined) window.clearTimeout(saveTimer)
+    }
+  }, [])
+
+  // The orb is created before settings resolve and never remounts on a theme
+  // change, so mirror the saved palette here instead of waiting for relaunch.
+  useEffect(() => {
+    let disposed = false
+    void window.textLens
+      .getSettings?.()
+      .then((settings) => {
+        if (!disposed) applyTheme(settings.appearance.theme)
+      })
+      .catch(() => {
+        // The locally stored theme remains a usable fallback.
+      })
+    const unsubscribe = window.textLens.onSettingsChanged?.((settings) => {
+      applyTheme(settings.appearance.theme)
+    })
+    return () => {
+      disposed = true
+      unsubscribe?.()
     }
   }, [])
 

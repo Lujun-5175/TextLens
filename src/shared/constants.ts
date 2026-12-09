@@ -109,11 +109,12 @@ export const DEFAULT_TOOLBAR_SETTINGS = {
 } as const
 
 export const DEFAULT_APPEARANCE_SETTINGS = {
-  theme: 'warm'
+  theme: 'radix'
 } as const
 
 /** Selectable appearance themes, in settings-UI order. */
 export const THEME_OPTIONS = [
+  { id: 'radix', name: '砂紫' },
   { id: 'warm', name: '暖白' },
   { id: 'classic', name: '经典' },
   { id: 'sage', name: '苔绿' },

@@ -90,16 +90,16 @@ describe('settings schemas and defaults', () => {
     for (const action of DEFAULT_ACTIONS.filter((candidate) => 'prompt' in candidate)) {
       expect(action.prompt).toContain(TEXT_PLACEHOLDER)
     }
-    expect(DEFAULT_APP_SETTINGS.appearance).toEqual({ theme: 'warm' })
-    expect(DEFAULT_PUBLIC_SETTINGS.appearance).toEqual({ theme: 'warm' })
+    expect(DEFAULT_APP_SETTINGS.appearance).toEqual({ theme: 'radix' })
+    expect(DEFAULT_PUBLIC_SETTINGS.appearance).toEqual({ theme: 'radix' })
   })
 
   it('applies appearance theme defaults and validates theme ids', () => {
     const appWithoutAppearance = (({ appearance: _appearance, ...rest }) => rest)(DEFAULT_APP_SETTINGS)
-    expect(appSettingsSchema.parse(appWithoutAppearance).appearance).toEqual({ theme: 'warm' })
+    expect(appSettingsSchema.parse(appWithoutAppearance).appearance).toEqual({ theme: 'radix' })
 
     const publicWithoutAppearance = (({ appearance: _appearance, ...rest }) => rest)(DEFAULT_PUBLIC_SETTINGS)
-    expect(publicSettingsSchema.parse(publicWithoutAppearance).appearance).toEqual({ theme: 'warm' })
+    expect(publicSettingsSchema.parse(publicWithoutAppearance).appearance).toEqual({ theme: 'radix' })
 
     const themed = appSettingsSchema.parse({
       ...appWithoutAppearance,
@@ -116,7 +116,7 @@ describe('settings schemas and defaults', () => {
     expect(update.appearance).toEqual({ theme: 'ocean' })
 
     const migrated = migrateAppSettings({ ...DEFAULT_APP_SETTINGS, version: 11 })
-    expect(migrated.appearance).toEqual({ theme: 'warm' })
+    expect(migrated.appearance).toEqual({ theme: 'radix' })
   })
 
   it('rejects settings written by a newer schema version', () => {

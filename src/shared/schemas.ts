@@ -526,7 +526,7 @@ export const toolbarSettingsSchema = z
   .strict()
 export type ToolbarSettings = z.infer<typeof toolbarSettingsSchema>
 
-export const themeSchema = z.enum(['warm', 'classic', 'sand', 'sage', 'ocean'])
+export const themeSchema = z.enum(['radix', 'warm', 'classic', 'sand', 'sage', 'ocean'])
 export type Theme = z.infer<typeof themeSchema>
 
 export const appearanceSettingsSchema = z
@@ -643,7 +643,7 @@ const commonSettingsShape = {
   locale: supportedLocaleSchema,
   translate: translationSettingsSchema,
   toolbar: toolbarSettingsSchema,
-  appearance: appearanceSettingsSchema.default({ theme: 'warm' }),
+  appearance: appearanceSettingsSchema.default({ theme: 'radix' }),
   result: resultSettingsSchema,
   trigger: triggerSettingsSchema,
   application: applicationSettingsSchema,

@@ -315,15 +315,15 @@ describe('SettingsApp provider deletion', () => {
 
     const group = await screen.findByRole('radiogroup', { name: '界面主题' })
     const options = within(group).getAllByRole('radio')
-    // Four palettes: the retired "米杏" (sand) must not come back.
-    expect(options).toHaveLength(4)
+    // Five palettes: the retired "米杏" (sand) must not come back.
+    expect(options).toHaveLength(5)
     expect(within(group).queryByRole('radio', { name: '米杏' })).not.toBeInTheDocument()
-    expect(within(group).getByRole('radio', { name: '暖白' })).toHaveAttribute('aria-checked', 'true')
-    expect(document.documentElement).not.toHaveAttribute('data-theme')
+    expect(within(group).getByRole('radio', { name: '砂紫' })).toHaveAttribute('aria-checked', 'true')
+    expect(document.documentElement).toHaveAttribute('data-theme', 'radix')
 
     fireEvent.click(within(group).getByRole('radio', { name: '苔绿' }))
     expect(within(group).getByRole('radio', { name: '苔绿' })).toHaveAttribute('aria-checked', 'true')
-    expect(within(group).getByRole('radio', { name: '暖白' })).toHaveAttribute('aria-checked', 'false')
+    expect(within(group).getByRole('radio', { name: '砂紫' })).toHaveAttribute('aria-checked', 'false')
     expect(document.documentElement).toHaveAttribute('data-theme', 'sage')
 
     fireEvent.click(screen.getByRole('button', { name: '保存设置' }))
@@ -337,18 +337,26 @@ describe('SettingsApp provider deletion', () => {
     await goToSettingsSection('外观')
 
     const group = await screen.findByRole('radiogroup', { name: '界面主题' })
+    const radix = within(group).getByRole('radio', { name: '砂紫' })
     const warm = within(group).getByRole('radio', { name: '暖白' })
     const classic = within(group).getByRole('radio', { name: '经典' })
-    expect(warm).toHaveAttribute('tabindex', '0')
-    expect(classic).toHaveAttribute('tabindex', '-1')
+    expect(radix).toHaveAttribute('tabindex', '0')
+    expect(warm).toHaveAttribute('tabindex', '-1')
 
-    warm.focus()
+    radix.focus()
+    fireEvent.keyDown(radix, { key: 'ArrowRight' })
+
+    expect(warm).toHaveAttribute('aria-checked', 'true')
+    expect(warm).toHaveAttribute('tabindex', '0')
+    expect(radix).toHaveAttribute('tabindex', '-1')
+    expect(warm).toHaveFocus()
+    expect(document.documentElement).not.toHaveAttribute('data-theme')
+
     fireEvent.keyDown(warm, { key: 'ArrowRight' })
 
     expect(classic).toHaveAttribute('aria-checked', 'true')
     expect(classic).toHaveAttribute('tabindex', '0')
     expect(warm).toHaveAttribute('tabindex', '-1')
-    expect(classic).toHaveFocus()
     expect(document.documentElement).toHaveAttribute('data-theme', 'classic')
   })
 

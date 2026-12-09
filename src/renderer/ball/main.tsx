@@ -6,13 +6,13 @@ import '../themes.css'
 import './ball.css'
 import { installTauriBridge } from '../lib/tauriBridge'
 import { WindowErrorBoundary } from '../lib/ErrorBoundary'
-import { applyTheme, storedTheme } from '../lib/theme'
+import { applyTheme, initialTheme } from '../lib/theme'
 import { BallApp } from './BallApp'
 import { BallMenuApp } from '../ball-menu/BallMenuApp'
 import '../ball-menu/ball-menu.css'
 
 installTauriBridge()
-applyTheme(storedTheme())
+applyTheme(initialTheme())
 
 const root = document.getElementById('root')
 

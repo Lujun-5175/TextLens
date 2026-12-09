@@ -7,7 +7,7 @@ import './result.css'
 import { installTauriBridge } from '../lib/tauriBridge'
 import { runDetached } from '../lib/asyncEffects'
 import { WindowErrorBoundary } from '../lib/ErrorBoundary'
-import { applyTheme, storedTheme } from '../lib/theme'
+import { applyTheme, initialTheme } from '../lib/theme'
 import { startActionEventStore } from './actionEventStore'
 import { ResultApp } from './ResultApp'
 import {
@@ -16,7 +16,7 @@ import {
 } from './resultSessionBootstrap'
 
 installTauriBridge()
-applyTheme(storedTheme())
+applyTheme(initialTheme())
 
 const root = document.getElementById('root')
 

@@ -339,6 +339,9 @@ impl Default for ToolbarSettings {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Theme {
+    /// Neutral sand surfaces with a violet accent; the default palette.
+    #[serde(rename = "radix")]
+    Radix,
     #[serde(rename = "warm")]
     Warm,
     #[serde(rename = "classic")]
@@ -346,8 +349,9 @@ pub enum Theme {
     /// Retired from the picker (the palette read as muddy next to the others).
     ///
     /// The variant stays so an existing `settings.json` that still says "sand"
-    /// keeps deserializing; `normalize_and_validate` folds it back to `Warm`
-    /// instead of failing the whole file, which used to mean a startup panic.
+    /// keeps deserializing; `normalize_and_validate` folds it back to the
+    /// default palette instead of failing the whole file, which used to mean a
+    /// startup panic.
     #[serde(rename = "sand")]
     Sand,
     #[serde(rename = "sage")]
@@ -358,7 +362,7 @@ pub enum Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        Self::Warm
+        Self::Radix
     }
 }
 
@@ -371,7 +375,9 @@ pub struct AppearanceSettings {
 
 impl Default for AppearanceSettings {
     fn default() -> Self {
-        Self { theme: Theme::Warm }
+        Self {
+            theme: Theme::Radix,
+        }
     }
 }
 
@@ -1406,7 +1412,7 @@ impl AppSettings {
         // lands on the default theme on the next launch instead of a theme the
         // picker cannot show.
         if self.appearance.theme == Theme::Sand {
-            self.appearance.theme = Theme::Warm;
+            self.appearance.theme = Theme::Radix;
         }
 
         if self.capture_shortcut.len() > 128 || !valid_shortcut(&self.capture_shortcut) {
@@ -1815,7 +1821,7 @@ mod tests {
         let mut settings = AppSettings::default();
         settings.appearance.theme = Theme::Sand;
         let normalized = settings.normalize_and_validate().unwrap();
-        assert_eq!(normalized.appearance.theme, Theme::Warm);
+        assert_eq!(normalized.appearance.theme, Theme::Radix);
 
         let parsed: Theme = serde_json::from_str("\"sand\"").unwrap();
         assert_eq!(parsed, Theme::Sand);
