@@ -1294,6 +1294,37 @@ impl WindowCoordinator {
         }
     }
 
+    /// Creates a hidden result renderer that only warms the WebView process,
+    /// the result bundle and the lazily loaded Markdown chunk. It owns no
+    /// session and never calls IPC; the next real result window reuses the
+    /// warmed process/cache but keeps its own session label.
+    pub fn prewarm_result_shell(&self, app: &AppHandle) -> tauri::Result<()> {
+        const WARMUP_LABEL: &str = "result-warmup";
+        if app.get_webview_window(WARMUP_LABEL).is_some() {
+            return Ok(());
+        }
+        let _window = WebviewWindowBuilder::new(
+            app,
+            WARMUP_LABEL,
+            WebviewUrl::App("result/index.html?warm=1".into()),
+        )
+        .title("TextLens")
+        .inner_size(520.0, 360.0)
+        .decorations(false)
+        .transparent(true)
+        .resizable(false)
+        .minimizable(false)
+        .maximizable(false)
+        .fullscreen(false)
+        .skip_taskbar(true)
+        .focusable(false)
+        .focused(false)
+        .visible(false)
+        .shadow(false)
+        .build()?;
+        Ok(())
+    }
+
     pub fn create_result_window(
         &self,
         app: &AppHandle,

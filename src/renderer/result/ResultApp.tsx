@@ -74,6 +74,7 @@ import {
   resolveContextWindow
 } from './contextUsage'
 import { ResultOutput, stripLeadingBlankLines } from './ResultOutput'
+import { safeMarkdownLoader } from './LazySafeMarkdown'
 import {
   MAX_ATTACHMENTS,
   describeAttachment,
@@ -523,6 +524,9 @@ export interface ResultAppProps {
 
 export function ResultApp({ bootstrap = null }: ResultAppProps = {}): JSX.Element {
   const sessionId = bootstrap?.sessionId.trim() ?? ''
+  const warm =
+    !bootstrap && window.location.search.includes('warm=1')
+  if (warm) return <ResultWarmShell />
   if (!bootstrap || !sessionId) {
     return (
       <main className="result-window">
@@ -537,6 +541,36 @@ export function ResultApp({ bootstrap = null }: ResultAppProps = {}): JSX.Elemen
     )
   }
   return <ResultSessionApp sessionId={sessionId} bootstrap={bootstrap} />
+}
+
+/**
+ * Hidden shell loaded at startup. It warms the result renderer, the Markdown
+ * chunk and the WebView2/WKWebView process without creating a session or
+ * touching IPC. The window stays invisible until a real result replaces it
+ * with its own label and session.
+ */
+function ResultWarmShell(): JSX.Element {
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void safeMarkdownLoader.preload().catch(() => undefined)
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [])
+  return (
+    <main className="result-window" data-loading="true">
+      <header className="result-header">
+        <div className="result-heading">
+          <span className="result-skeleton__line result-skeleton__line--short" />
+        </div>
+      </header>
+      <div className="result-skeleton" aria-hidden="true">
+        <div className="result-skeleton__title" />
+        <div className="result-skeleton__line" />
+        <div className="result-skeleton__line result-skeleton__line--short" />
+        <div className="result-skeleton__line" />
+      </div>
+    </main>
+  )
 }
 
 function ResultSessionApp({
@@ -1436,48 +1470,69 @@ function ResultSessionApp({
 
   const consumeBootstrap = useCallback(async (
     start: () => Promise<ResultSessionSnapshot | null>,
-    isDisposed: () => boolean
+    isDisposed: () => boolean,
+    forceReveal = false
   ): Promise<void> => {
-    let snapshot: ResultSessionSnapshot | null
-    try {
-      snapshot = await start()
-      if (isDisposed()) return
-      if (!snapshot) throw new Error('结果会话不可用')
-      setSession(snapshot)
-      setPinned(snapshot.pinned)
-      setBootstrapMessage('')
-    } catch {
-      if (!isDisposed()) {
-        setBootstrapMessage('无法连接结果会话，请重试。')
+    // Reveal and snapshot hydration are independent. Start both at once so
+    // the window appears with its loading skeleton instead of waiting for the
+    // ready handshake, settings and transcript reconciliation first.
+    const revealPromise = bootstrap.reveal(async () => {
+      // Native layout and the first hydrated React frame are independent.
+      // Overlap them so showing the window adds no extra serial frame.
+      await Promise.all([
+        window.textLens.prepareResultReveal?.(sessionId),
+        waitForResultRevealFrames()
+      ])
+      if (window.textLens.commitResultReveal) {
+        await window.textLens.commitResultReveal(sessionId)
       }
-      return
-    }
-
-    try {
-      await bootstrap.reveal(async () => {
-        // Native layout and the first hydrated React frame are independent.
-        // Overlap them so showing the window adds no extra serial frame.
-        await Promise.all([
-          window.textLens.prepareResultReveal?.(sessionId),
-          waitForResultRevealFrames()
-        ])
-        if (window.textLens.commitResultReveal) {
-          await window.textLens.commitResultReveal(sessionId)
+    }, forceReveal).then(
+      () => {
+        // Flip the native reveal state as soon as the window is committed.
+        // The snapshot can still be loading, and the skeleton should already
+        // be visible under the themed surface.
+        if (!isDisposed()) {
+          flushPendingActionEvents('native-reveal')
+          setRevealCommitted(true)
         }
-      })
-      if (isDisposed()) return
-      flushPendingActionEvents('native-reveal')
-      setRevealCommitted(true)
-    } catch {
-      if (isDisposed()) return
-      const revealMessage = '结果窗口显示失败，请重试。'
-      setCommandMessage(revealMessage)
-      runDetached(window.textLens.failResultReveal?.(sessionId, revealMessage), {
-        scope: 'result',
-        operation: 'fail-result-reveal',
-        onError: (error) => setCommandMessage(getErrorMessage(error, revealMessage))
-      })
-    }
+        return true
+      },
+      () => {
+        if (!isDisposed()) {
+          const revealMessage = '结果窗口显示失败，请重试。'
+          setCommandMessage(revealMessage)
+          runDetached(window.textLens.failResultReveal?.(sessionId, revealMessage), {
+            scope: 'result',
+            operation: 'fail-result-reveal',
+            onError: (error) => setCommandMessage(getErrorMessage(error, revealMessage))
+          })
+        }
+        return false
+      }
+    )
+    const snapshotPromise = Promise.resolve().then(() => start()).then(
+      (snapshot) => {
+        if (!isDisposed()) {
+          if (snapshot) {
+            // Hydrate as soon as the handshake resolves; the native reveal may
+            // still be running its frame budget, and the skeleton is already
+            // on screen.
+            setSession(snapshot)
+            setPinned(snapshot.pinned)
+            setBootstrapMessage('')
+          } else {
+            setBootstrapMessage('无法连接结果会话，请重试。')
+          }
+        }
+        return snapshot
+      },
+      () => {
+        if (!isDisposed()) setBootstrapMessage('无法连接结果会话，请重试。')
+        return null
+      }
+    )
+    await Promise.allSettled([snapshotPromise, revealPromise])
+    if (isDisposed()) return
   }, [bootstrap, sessionId])
 
   useEffect(() => {
@@ -1497,7 +1552,7 @@ function ResultSessionApp({
     if (bootstrapRetryInFlight.current) return
     bootstrapRetryInFlight.current = true
     setBootstrapRetrying(true)
-    runDetached(consumeBootstrap(bootstrap.retryStart, () => disposedRef.current).finally(() => {
+    runDetached(consumeBootstrap(bootstrap.retryStart, () => disposedRef.current, true).finally(() => {
       bootstrapRetryInFlight.current = false
       if (!disposedRef.current) setBootstrapRetrying(false)
     }), {
@@ -1519,6 +1574,16 @@ function ResultSessionApp({
     preparingRequestRef.current = null
     setPreparingRequestId(null)
   }, [sessionId])
+
+  // The rich Markdown renderer is a separate chunk. Fetch it while the answer
+  // is still streaming so the final commit does not pay an extra waterfall.
+  useEffect(() => {
+    if (!revealCommitted) return
+    const timer = window.setTimeout(() => {
+      void safeMarkdownLoader.preload().catch(() => undefined)
+    }, 120)
+    return () => window.clearTimeout(timer)
+  }, [revealCommitted])
 
   useEffect(() => {
     if (preparingRequestId === requestId || preparationFailure?.requestId === preparingRequestId) {
@@ -1880,6 +1945,7 @@ function ResultSessionApp({
       className={`result-window ${windowsRenderer ? 'result-window--windows' : ''}`}
       style={style}
       data-reveal-state={bootstrapMessage ? 'error' : revealCommitted ? 'visible' : 'preparing'}
+      data-loading={!session && !bootstrapMessage ? 'true' : undefined}
       data-maximized={maximized ? 'true' : undefined}
       onPointerEnter={pointerEnter}
       onPointerLeave={pointerLeave}
@@ -2103,6 +2169,17 @@ function ResultSessionApp({
           </button>
         </div>
       </header>
+
+      {!session && !bootstrapMessage && (
+        <div className="result-skeleton" role="status" aria-busy="true" aria-label="正在载入结果">
+          <div className="result-skeleton__title" />
+          <div className="result-skeleton__line" />
+          <div className="result-skeleton__line result-skeleton__line--short" />
+          <div className="result-skeleton__line" />
+          <div className="result-skeleton__line result-skeleton__line--mid" />
+          <div className="result-skeleton__composer" />
+        </div>
+      )}
 
       <ResultContentFrame
         scrollRef={contentRef}

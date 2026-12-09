@@ -264,6 +264,14 @@ describe('ResultApp sessionId query', () => {
     expect(beginResultReady).not.toHaveBeenCalled()
     expect(closeResult).not.toHaveBeenCalledWith('legacy')
   })
+
+  it('renders the warm shell without starting a session', async () => {
+    const { beginResultReady } = await renderWithoutSessionId('?warm=1')
+
+    expect(document.querySelector('.result-skeleton')).not.toBeNull()
+    expect(screen.queryByText('结果会话无效')).not.toBeInTheDocument()
+    await waitFor(() => expect(beginResultReady).not.toHaveBeenCalled())
+  })
 })
 
 describe('ResultApp window interactions', () => {

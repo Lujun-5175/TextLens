@@ -104,6 +104,17 @@ pub fn run() {
                 .state::<RuntimeState>()
                 .windows
                 .ensure_toolbar(&handle)?;
+            // Warm the result renderer after the tray/settings are up. The
+            // hidden window owns no session; it only loads the result bundle,
+            // WebView process and Markdown chunk for the first real result.
+            let warm_handle = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+                let runtime = warm_handle.state::<RuntimeState>();
+                if let Err(error) = runtime.windows.prewarm_result_shell(&warm_handle) {
+                    eprintln!("[result] stage=warmup error_class=window: {error}");
+                }
+            });
             runtime::spawn_selection_loop(handle.clone(), receiver)?;
             runtime::setup_tray(&handle)?;
             {

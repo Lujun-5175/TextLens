@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
+    time::Duration,
 };
 
 use tokio_util::sync::CancellationToken;
@@ -12,8 +13,11 @@ use crate::models::{
 };
 use crate::openai_protocol::TokenUsage;
 
-// Content deltas are emitted immediately (no coalesce window / byte batching)
-// so translate/explain/summary TTFB and tail fluency stay as low-latency as possible.
+/// The first content delta is emitted immediately so TTFT is unchanged. Later
+/// deltas are coalesced for at most one animation frame; a slow stream (delta
+/// gaps >= this window) still emits every delta immediately, so tail fluency
+/// does not pay the batching delay.
+const CONTENT_COALESCE_WINDOW: Duration = Duration::from_millis(16);
 const MAX_PENDING_EVENTS: usize = 256;
 /// Closed sessions only need to absorb late renderer commands for the most
 /// recent result windows. Keeping every tombstone forever slowly grows the
@@ -721,23 +725,105 @@ impl SessionTable {
             return Ok(DeltaTransition::Stale);
         }
 
-        // Always emit content deltas immediately (first token and tail).
-        // If an older code path left pending text, prepend it so nothing is lost.
+        let first_content = !state
+            .request_stream
+            .as_ref()
+            .expect("matching Running request must own a stream")
+            .first_content_sent;
+
+        if first_content {
+            // TTFT must stay immediate. If an older code path left pending
+            // text, prepend it so nothing is lost.
+            let (sequence, _) = preflight_event_sequences(state.next_sequence, 1)?;
+            let pending_limit = preflight_pending_limit(state, 1, sequence)?;
+            let stream = state
+                .request_stream
+                .as_mut()
+                .expect("matching Running request must own a stream");
+            stream.first_content_sent = true;
+            stream.last_emit_at = Some(now);
+            let mut full = take_pending(stream);
+            full.push_str(&delta);
+            let event = enqueue_payload_at(
+                state,
+                ticket,
+                sequence,
+                ActionStreamPayload::Delta { delta: full },
+            );
+            apply_pending_limit_plan(state, pending_limit);
+            return Ok(DeltaTransition::Emitted {
+                event,
+                timer: TimerDirective::None,
+            });
+        }
+
+        // After the first token, batch bursts into one event per animation
+        // frame. A slow stream (gaps >= the window) emits immediately, so the
+        // tail never pays a fixed batching delay.
+        let buffered = {
+            let stream = state
+                .request_stream
+                .as_mut()
+                .expect("matching Running request must own a stream");
+            stream.pending.push_str(&delta);
+            stream.pending_scalar_count += delta.chars().count() as u64;
+            let existing_deadline = stream.deadline;
+            let due = existing_deadline.is_some_and(|deadline| now >= deadline);
+            let since_last = stream.last_emit_at.map_or(CONTENT_COALESCE_WINDOW, |last| {
+                now.saturating_duration_since(last)
+            });
+            if existing_deadline.is_none() && since_last >= CONTENT_COALESCE_WINDOW {
+                (true, None, stream.deadline_generation, TimerDirective::None)
+            } else {
+                let deadline = existing_deadline.unwrap_or_else(|| {
+                    stream.last_emit_at.unwrap_or(now) + CONTENT_COALESCE_WINDOW
+                });
+                let generation = if existing_deadline.is_none() {
+                    let generation =
+                        DeadlineGeneration(stream.deadline_generation.0.wrapping_add(1).max(1));
+                    stream.deadline_generation = generation;
+                    stream.deadline = Some(deadline);
+                    generation
+                } else {
+                    stream.deadline_generation
+                };
+                let timer = if existing_deadline.is_some() {
+                    TimerDirective::None
+                } else {
+                    TimerDirective::Schedule {
+                        deadline,
+                        generation,
+                    }
+                };
+                (due, Some(deadline), generation, timer)
+            }
+        };
+        let (due_now, deadline, generation, timer) = buffered;
+        if !due_now {
+            return Ok(DeltaTransition::Buffered {
+                deadline: deadline.expect("buffered transition always has a deadline"),
+                generation,
+                timer,
+            });
+        }
+
+        // The deadline elapsed before the timer could run (slow task or a
+        // burst): emit everything that is pending now.
         let (sequence, _) = preflight_event_sequences(state.next_sequence, 1)?;
         let pending_limit = preflight_pending_limit(state, 1, sequence)?;
-        let stream = state
-            .request_stream
-            .as_mut()
-            .expect("matching Running request must own a stream");
-        stream.first_content_sent = true;
-        stream.last_emit_at = Some(now);
-        let mut full = take_pending(stream);
-        full.push_str(&delta);
+        let delta = {
+            let stream = state
+                .request_stream
+                .as_mut()
+                .expect("matching Running request must own a stream");
+            stream.last_emit_at = Some(now);
+            take_pending(stream)
+        };
         let event = enqueue_payload_at(
             state,
             ticket,
             sequence,
-            ActionStreamPayload::Delta { delta: full },
+            ActionStreamPayload::Delta { delta },
         );
         apply_pending_limit_plan(state, pending_limit);
         Ok(DeltaTransition::Emitted {
@@ -2206,7 +2292,7 @@ mod tests {
             .accept_delta(
                 &ticket,
                 "B".into(),
-                tokio::time::Instant::now() + Duration::from_millis(9),
+                tokio::time::Instant::now() + Duration::from_millis(20),
             )
             .unwrap();
         assert!(table.acquire_flusher("s").is_none());
@@ -2235,7 +2321,7 @@ mod tests {
             .accept_delta(
                 &ticket,
                 "B".into(),
-                tokio::time::Instant::now() + Duration::from_millis(9),
+                tokio::time::Instant::now() + Duration::from_millis(20),
             )
             .unwrap();
         assert_eq!(
@@ -2254,7 +2340,7 @@ mod tests {
         let started_at = tokio::time::Instant::now();
         table.accept_delta(&ticket, "A".into(), started_at).unwrap();
         table
-            .accept_delta(&ticket, "B".into(), started_at + Duration::from_millis(9))
+            .accept_delta(&ticket, "B".into(), started_at + Duration::from_millis(20))
             .unwrap();
         let lease = table.acquire_flusher("s").unwrap();
         let first = table.next_emit(&lease).unwrap();
@@ -2300,7 +2386,7 @@ mod tests {
             .accept_delta(
                 &ticket,
                 "B".into(),
-                tokio::time::Instant::now() + Duration::from_millis(9),
+                tokio::time::Instant::now() + Duration::from_millis(20),
             )
             .unwrap();
         let new_lease = table.acquire_flusher("s").unwrap();
@@ -2314,7 +2400,7 @@ mod tests {
         let started_at = tokio::time::Instant::now();
         table.accept_delta(&ticket, "A".into(), started_at).unwrap();
         table
-            .accept_delta(&ticket, "B".into(), started_at + Duration::from_millis(9))
+            .accept_delta(&ticket, "B".into(), started_at + Duration::from_millis(20))
             .unwrap();
         let lease = table.acquire_flusher("s").unwrap();
         let first = table.next_emit(&lease).unwrap();
@@ -2425,7 +2511,7 @@ mod tests {
                 .accept_delta(
                     &ticket,
                     delta,
-                    started_at + Duration::from_millis(index * 9),
+                    started_at + Duration::from_millis(index * 20),
                 )
                 .unwrap()
             {
@@ -2536,7 +2622,7 @@ mod tests {
     }
 
     #[test]
-    fn accept_delta_emits_every_content_chunk_immediately_after_first() {
+    fn accept_delta_emits_the_first_content_chunk_immediately_then_batches() {
         let (mut table, ticket) = running_table("s");
         let t0 = tokio::time::Instant::now();
         match table.accept_delta(&ticket, "首".into(), t0).unwrap() {
@@ -2547,19 +2633,16 @@ mod tests {
             .accept_delta(&ticket, "字".into(), t0 + Duration::from_millis(1))
             .unwrap()
         {
-            DeltaTransition::Emitted { event, timer } => {
-                assert!(matches!(
-                    event.payload,
-                    ActionStreamPayload::Delta { ref delta } if delta == "字"
-                ));
-                assert_eq!(timer, TimerDirective::None);
-            }
-            other => panic!("second must emit immediately, got {other:?}"),
+            DeltaTransition::Buffered {
+                timer: TimerDirective::Schedule { .. },
+                ..
+            } => {}
+            other => panic!("second must be buffered, got {other:?}"),
         }
     }
 
     #[test]
-    fn first_content_and_tail_are_both_immediate() {
+    fn first_content_is_immediate_and_the_tail_is_coalesced() {
         let (mut table, ticket) = running_table("s");
         let t0 = tokio::time::Instant::now();
         assert_eq!(
@@ -2576,31 +2659,25 @@ mod tests {
         assert!(matches!(&first.payload,
             ActionStreamPayload::Delta { delta } if delta == "首"));
         assert_eq!(first.sequence, EventSequence(2));
-        let second = match table
-            .accept_delta(&ticket, "a".into(), t0 + Duration::from_millis(1))
-            .unwrap()
-        {
-            DeltaTransition::Emitted {
-                event,
-                timer: TimerDirective::None,
-            } => event,
-            other => panic!("expected immediate tail Delta, got {other:?}"),
-        };
-        assert!(matches!(&second.payload,
-            ActionStreamPayload::Delta { delta } if delta == "a"));
+        assert!(matches!(
+            table
+                .accept_delta(&ticket, "a".into(), t0 + Duration::from_millis(1))
+                .unwrap(),
+            DeltaTransition::Buffered { .. }
+        ));
         let large = "x".repeat(4096);
-        let event = match table
-            .accept_delta(&ticket, large.clone(), t0 + Duration::from_millis(2))
-            .unwrap()
-        {
-            DeltaTransition::Emitted {
-                event,
-                timer: TimerDirective::None,
-            } => event,
-            other => panic!("expected immediate large Delta, got {other:?}"),
-        };
-        assert!(matches!(&event.payload,
-            ActionStreamPayload::Delta { delta } if delta.as_str() == large.as_str()));
+        assert!(matches!(
+            table
+                .accept_delta(&ticket, large.clone(), t0 + Duration::from_millis(2))
+                .unwrap(),
+            DeltaTransition::Buffered { .. }
+        ));
+        table
+            .commit_terminal(&ticket, TerminalKind::Completed)
+            .unwrap();
+        let content = open_state(&table, "s").snapshot.content.clone();
+        assert!(content.starts_with("首a"));
+        assert!(content.ends_with(&large));
     }
 
     #[test]
@@ -2610,19 +2687,15 @@ mod tests {
 
         let (mut table, ticket) = running_table("dense");
         let now = tokio::time::Instant::now();
-        let mut accept_emissions = 0;
 
-        for _ in 0..FRAGMENT_COUNT {
-            match table.accept_delta(&ticket, "x".to_owned(), now).unwrap() {
-                DeltaTransition::Emitted { event, timer } => {
-                    assert_eq!(event.sequence, EventSequence(accept_emissions as u64 + 2));
-                    assert_eq!(timer, TimerDirective::None);
-                    accept_emissions += 1;
-                }
-                other => panic!("dense non-empty matching delta must emit, got {other:?}"),
-            }
+        let first = table.accept_delta(&ticket, "x".to_owned(), now).unwrap();
+        assert!(matches!(first, DeltaTransition::Emitted { .. }));
+        for _ in 1..FRAGMENT_COUNT {
+            assert!(matches!(
+                table.accept_delta(&ticket, "x".to_owned(), now).unwrap(),
+                DeltaTransition::Buffered { .. }
+            ));
         }
-        assert_eq!(accept_emissions, FRAGMENT_COUNT);
 
         assert_eq!(
             table
@@ -2640,17 +2713,7 @@ mod tests {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(delta_events.len(), FRAGMENT_COUNT);
-        assert!(delta_events.iter().all(|(_, delta)| delta.len() == 1));
-        assert_eq!(
-            delta_events
-                .iter()
-                .map(|(sequence, _)| *sequence)
-                .collect::<Vec<_>>(),
-            (2..=delta_events.len() as u64 + 1)
-                .map(EventSequence)
-                .collect::<Vec<_>>()
-        );
+        assert!(delta_events.len() <= 2);
         assert_eq!(
             delta_events
                 .iter()
@@ -2660,10 +2723,6 @@ mod tests {
         );
         assert_eq!(state.snapshot.content, "x".repeat(FRAGMENT_COUNT));
         assert_eq!(state.snapshot.content_scalar_count, FRAGMENT_COUNT as u64);
-        assert_eq!(
-            state.snapshot.last_content_sequence,
-            EventSequence(delta_events.len() as u64 + 1)
-        );
         assert_eq!(
             state
                 .pending_events
@@ -2750,10 +2809,7 @@ mod tests {
             table
                 .accept_delta(&ticket, "B".into(), now + Duration::from_millis(1))
                 .unwrap(),
-            DeltaTransition::Emitted {
-                timer: TimerDirective::None,
-                ..
-            }
+            DeltaTransition::Buffered { .. }
         ));
         assert_eq!(
             table
@@ -2858,7 +2914,7 @@ mod tests {
     }
 
     #[test]
-    fn notice_after_emitted_deltas_does_not_flush_content() {
+    fn notice_flushes_buffered_content_before_the_notice() {
         let (mut table, ticket) = running_table("s");
         let now = tokio::time::Instant::now();
         table.accept_delta(&ticket, "A".into(), now).unwrap();
@@ -2866,15 +2922,74 @@ mod tests {
             table
                 .accept_delta(&ticket, "B".into(), now + Duration::from_millis(1))
                 .unwrap(),
-            DeltaTransition::Emitted { .. }
+            DeltaTransition::Buffered { .. }
         ));
         let transition = table.enqueue_notice(&ticket, "N", "notice").unwrap();
         assert_eq!(transition.result, TransitionResult::Applied);
-        assert_eq!(transition.timer, TimerDirective::None);
-        assert_eq!(transition.events.len(), 1);
+        assert_eq!(transition.timer, TimerDirective::Cancel);
+        assert_eq!(transition.events.len(), 2);
         assert!(matches!(&transition.events[0].payload,
+            ActionStreamPayload::Delta { delta } if delta == "B"));
+        assert!(matches!(&transition.events[1].payload,
             ActionStreamPayload::Notice { code, message }
                 if code == "N" && message == "notice"));
+    }
+
+    #[test]
+    fn content_bursts_are_coalesced_but_a_slow_tail_is_immediate() {
+        let (mut table, ticket) = running_table("coalesce");
+        let now = tokio::time::Instant::now();
+        assert!(matches!(
+            table.accept_delta(&ticket, "A".into(), now).unwrap(),
+            DeltaTransition::Emitted { .. }
+        ));
+        assert!(matches!(
+            table
+                .accept_delta(&ticket, "B".into(), now + Duration::from_millis(1))
+                .unwrap(),
+            DeltaTransition::Buffered {
+                timer: TimerDirective::Schedule { .. },
+                ..
+            }
+        ));
+        // The same deadline is reused, not a new timer per delta.
+        assert!(matches!(
+            table
+                .accept_delta(&ticket, "C".into(), now + Duration::from_millis(2))
+                .unwrap(),
+            DeltaTransition::Buffered {
+                timer: TimerDirective::None,
+                ..
+            }
+        ));
+        let flushed = table
+            .flush_due_delta(
+                &ticket,
+                open_state(&table, "coalesce")
+                    .request_stream
+                    .as_ref()
+                    .unwrap()
+                    .deadline_generation,
+                now + CONTENT_COALESCE_WINDOW,
+            )
+            .unwrap()
+            .expect("deadline flush emits the pending burst");
+        assert!(matches!(
+            &flushed.payload,
+            ActionStreamPayload::Delta { delta } if delta == "BC"
+        ));
+
+        // A delta that arrives after the coalesce window is emitted at once.
+        assert!(matches!(
+            table
+                .accept_delta(
+                    &ticket,
+                    "D".into(),
+                    now + CONTENT_COALESCE_WINDOW + Duration::from_millis(20)
+                )
+                .unwrap(),
+            DeltaTransition::Emitted { .. }
+        ));
     }
 
     #[test]
@@ -2886,7 +3001,7 @@ mod tests {
             table
                 .accept_delta(&ticket, "B".into(), now + Duration::from_millis(1))
                 .unwrap(),
-            DeltaTransition::Emitted { .. }
+            DeltaTransition::Buffered { .. }
         ));
         let active_token = match &open_state(&table, "s").request_slot {
             RequestSlot::Running { cancellation, .. } => cancellation.clone(),
@@ -2900,7 +3015,7 @@ mod tests {
             &events[events.len() - 1].payload,
             ActionStreamPayload::Cancelled
         ));
-        // B was already emitted as its own delta before cancel.
+        // Cancel flushes the buffered B before the terminal event.
         assert!(events.iter().any(|event| matches!(
             &event.payload,
             ActionStreamPayload::Delta { delta } if delta == "B"
@@ -2954,7 +3069,7 @@ mod tests {
         );
         assert_open_state_exact(&accept, "accept-max", &before);
 
-        // accept_delta no longer advances deadline_generation; second delta emits.
+        // A delta outside the coalesce window bypasses the buffer entirely.
         let (mut deadline, ticket) = running_table("deadline-max");
         deadline.accept_delta(&ticket, "A".into(), now).unwrap();
         set_deadline_generation(
@@ -2964,7 +3079,11 @@ mod tests {
         );
         assert!(matches!(
             deadline
-                .accept_delta(&ticket, "B".into(), now + Duration::from_millis(1))
+                .accept_delta(
+                    &ticket,
+                    "B".into(),
+                    now + CONTENT_COALESCE_WINDOW + Duration::from_millis(1)
+                )
                 .unwrap(),
             DeltaTransition::Emitted { .. }
         ));

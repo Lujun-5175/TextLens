@@ -17,7 +17,7 @@ export interface ResultSessionBootstrap {
   start(): Promise<ResultSessionSnapshot | null>
   retryStart(): Promise<ResultSessionSnapshot | null>
   recover(): Promise<ResultSessionSnapshot | null>
-  reveal(run: () => Promise<void>): Promise<void>
+  reveal(run: () => Promise<void>, force?: boolean): Promise<void>
 }
 
 interface HandshakeOutcome {
@@ -141,7 +141,8 @@ export function createResultSessionBootstrap(
     start,
     retryStart,
     recover,
-    reveal(run: () => Promise<void>): Promise<void> {
+    reveal(run: () => Promise<void>, force = false): Promise<void> {
+      if (force) revealPromise = null
       if (!revealPromise) revealPromise = run()
       return revealPromise
     }
