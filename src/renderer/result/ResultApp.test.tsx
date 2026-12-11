@@ -694,6 +694,100 @@ describe('ResultApp window interactions', () => {
     expect(container.querySelector('pre')?.textContent).toContain('const answer = 42')
   }, 20_000)
 
+  it('offers a table of contents for a completed answer and jumps from it', async () => {
+    const content = [
+      '# 主题',
+      '',
+      '开头段落。',
+      '## 第一节',
+      '',
+      '第一节的正文。',
+      '## 第二节',
+      '',
+      '第二节的正文。',
+      '### 细节',
+      '',
+      '细节段落。'
+    ].join('\n')
+    await renderResult({
+      ...completedSession,
+      content,
+      contentScalarCount: countUnicodeScalars(content)
+    })
+
+    const trigger = await screen.findByRole(
+      'button',
+      { name: '打开目录' },
+      { timeout: 15_000 }
+    )
+    fireEvent.click(trigger)
+    const dialog = await screen.findByRole('dialog', { name: '答案目录' })
+    expect(within(dialog).getByRole('button', { name: '第一节' })).toBeInTheDocument()
+    expect(within(dialog).getByRole('button', { name: '第二节' })).toBeInTheDocument()
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '第二节' }))
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '答案目录' })).not.toBeInTheDocument()
+    )
+    await waitFor(() => expect(trigger).toHaveFocus())
+  })
+
+  it('lists headings from every answer in a multi-turn conversation', async () => {
+    const first = '## 第一轮\n\n第一轮的正文。'
+    const second = '## 第二轮\n\n第二轮的正文。'
+    const transcript = askTranscript([
+      ['问题一', first],
+      ['问题二', second]
+    ])
+    await renderResult(resultSnapshot({
+      actionId: 'ask-ai',
+      content: second,
+      contentScalarCount: countUnicodeScalars(second),
+      transcript
+    }))
+
+    await screen.findByRole('heading', { name: '第二轮', level: 2 }, { timeout: 15_000 })
+    fireEvent.click(
+      await screen.findByRole('button', { name: '打开目录' }, { timeout: 15_000 })
+    )
+    const dialog = await screen.findByRole('dialog', { name: '答案目录' })
+    expect(within(dialog).getByRole('button', { name: '问题一' })).toHaveClass(
+      'answer-toc__question'
+    )
+    expect(within(dialog).getByRole('button', { name: '问题二' })).toBeInTheDocument()
+    expect(within(dialog).getByText('2 个问题')).toBeInTheDocument()
+    expect(
+      await within(dialog).findByRole('button', { name: '第一轮' })
+    ).toBeInTheDocument()
+    expect(
+      await within(dialog).findByRole('button', { name: '第二轮' })
+    ).toBeInTheDocument()
+  })
+
+  it('hides the outline while the answer is still streaming', async () => {
+    const content = '## 第一节\n\n正文\n\n## 第二节\n\n正文'
+    await renderResult({
+      ...completedSession,
+      status: 'streaming',
+      content,
+      contentScalarCount: countUnicodeScalars(content)
+    })
+
+    expect(screen.queryByRole('button', { name: '打开目录' })).not.toBeInTheDocument()
+  })
+
+  it('hides the outline for a single-section answer', async () => {
+    const content = '## 只有一节\n\n正文内容'
+    await renderResult({
+      ...completedSession,
+      content,
+      contentScalarCount: countUnicodeScalars(content)
+    })
+
+    expect(await screen.findByRole('heading', { name: '只有一节', level: 2 })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '打开目录' })).not.toBeInTheDocument()
+  })
+
   it('keeps Markdown plain during streaming and renders it after completion', async () => {
     await renderResult({
       ...completedSession,
@@ -969,8 +1063,9 @@ describe('ResultApp window interactions', () => {
     })
 
     await waitFor(() => expect(input).toHaveValue('继续说明失败原因'))
-    // Ask windows edit/resend instead of retrying: no footer 重试 button.
-    expect(screen.queryByRole('button', { name: '重试' })).not.toBeInTheDocument()
+    // The restored question can be edited, and the error banner can retry the
+    // failed turn without retracting it first.
+    expect(screen.getByRole('button', { name: '重试' })).toBeEnabled()
   })
 
   it('keeps the conversation scrollable while a follow-up waits for its first token', async () => {
@@ -1828,6 +1923,23 @@ describe('ResultApp in-place Ask conversation switching', () => {
     const controls = header?.querySelector('.result-window-actions')
     expect(controls?.querySelector('.result-window-divider')).not.toBeNull()
     expect(controls?.querySelectorAll('button')).toHaveLength(3)
+  })
+
+  it('offers a retry action when an Ask turn fails', async () => {
+    const { retryAction } = await renderResult(resultSnapshot({
+      actionId: 'ask-ai',
+      status: 'error',
+      content: '',
+      contentScalarCount: 0,
+      errorMessage: 'Service is too busy.',
+      retryable: true,
+      transcript: askTranscript([['问题', '']])
+    }))
+
+    const retry = await screen.findByRole('button', { name: '重试' })
+    expect(retry).toBeEnabled()
+    fireEvent.click(retry)
+    await waitFor(() => expect(retryAction).toHaveBeenCalledWith('session-1', undefined))
   })
 
   it('withdraws a failed question into the composer for editing', async () => {

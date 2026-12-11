@@ -2,6 +2,9 @@ import { useCallback, useEffect, useRef, type RefObject, type UIEvent } from 're
 
 const BOTTOM_THRESHOLD_PX = 64
 
+/** A reader-initiated jump (answer outline) must stop following immediately. */
+export const PAUSE_FOLLOW_EVENT = 'textlens:pause-follow'
+
 export function isNearScrollBottom(element: HTMLElement): boolean {
   return element.scrollHeight - element.scrollTop - element.clientHeight < BOTTOM_THRESHOLD_PX
 }
@@ -50,6 +53,17 @@ export function useAutoFollowOutput(
     followingRef.current = isNearScrollBottom(element)
     followedPositionRef.current = null
   }, [resetKey, scrollRef])
+
+  useEffect(() => {
+    const element = scrollRef.current
+    if (!element) return
+    const pause = (): void => {
+      followingRef.current = false
+      followedPositionRef.current = null
+    }
+    element.addEventListener(PAUSE_FOLLOW_EVENT, pause)
+    return () => element.removeEventListener(PAUSE_FOLLOW_EVENT, pause)
+  }, [scrollRef])
 
   useEffect(() => {
     const observed = observedRef.current

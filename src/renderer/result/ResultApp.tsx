@@ -1,5 +1,6 @@
 import { StreamingText } from './StreamingText'
 import { AskHistoryMenu } from './AskHistoryMenu'
+import { AnswerOutline } from './AnswerOutline'
 import {
   useCallback,
   useEffect,
@@ -1361,6 +1362,13 @@ function ResultSessionApp({
     errorSettingsRevision !== null &&
     settingsRevision > errorSettingsRevision
 
+  const retryDisabled =
+    retrying ||
+    followUpSubmitting ||
+    preparingRequestId !== null ||
+    !requestId ||
+    (!retryable && !settingsChangedSinceError)
+
   // The result window hydrates its snapshot while the request is still
   // streaming, so usage can only be fetched after the terminal event. Re-running
   // the ready handshake serves the same snapshot plus the usage the native side
@@ -2420,7 +2428,18 @@ function ResultSessionApp({
           )}
 
           {status === 'error' && <div className="result-error" role="alert"><CircleAlert size={20} /><div>
-            <strong>未能生成结果</strong><p>{errorMessage}</p></div></div>}
+            <strong>未能生成结果</strong><p>{errorMessage}</p></div>
+            {isAsk && (
+              <button
+                className="result-error__retry"
+                type="button"
+                disabled={retryDisabled}
+                onClick={() => void retry()}
+              >
+                {retrying ? '重试中…' : '重试'}
+              </button>
+            )}
+          </div>}
           {generationNotice && (
             <div className="result-inline-notice" role="status">{generationNotice}</div>
           )}
@@ -2444,7 +2463,7 @@ function ResultSessionApp({
                   type="button"
                   aria-label="重试"
                   title={settingsChangedSinceError ? '设置已更改，可重新发起' : '重新发送上一次请求'}
-                  disabled={retrying || followUpSubmitting || preparingRequestId !== null || !requestId || (!retryable && !settingsChangedSinceError)}
+                  disabled={retryDisabled}
                   onClick={() => void retry()}
                 >
                   <RefreshCw size={14} aria-hidden="true" />
@@ -2455,6 +2474,12 @@ function ResultSessionApp({
           </>
         )}
       </ResultContentFrame>
+
+      <AnswerOutline
+        scrollRef={contentRef}
+        enabled={status === 'completed'}
+        contentKey={requestId ?? ''}
+      />
 
       {bootstrapMessage && (
         <div className="result-command-error" role="alert">

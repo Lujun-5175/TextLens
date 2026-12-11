@@ -2,7 +2,7 @@ import { act, renderHook } from '@testing-library/react'
 import { createRef } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { isNearScrollBottom, useAutoFollowOutput } from './autoFollowOutput'
+import { isNearScrollBottom, PAUSE_FOLLOW_EVENT, useAutoFollowOutput } from './autoFollowOutput'
 
 let resizeCallback: ResizeObserverCallback | null = null
 const disconnect = vi.fn()
@@ -129,6 +129,40 @@ describe('result auto-follow scrolling', () => {
     act(() => resizeCallback?.([], {} as ResizeObserver))
     await act(async () => vi.advanceTimersByTimeAsync(16))
     expect(position).toBe(600)
+  })
+
+  it('stops following immediately when the answer outline jumps', async () => {
+    const scroller = document.createElement('div')
+    const observed = document.createElement('div')
+    let height = 500
+    let position = 300
+    Object.defineProperties(scroller, {
+      scrollHeight: { configurable: true, get: () => height },
+      clientHeight: { configurable: true, value: 200 },
+      scrollTop: {
+        configurable: true,
+        get: () => position,
+        set: (value: number) => { position = value }
+      }
+    })
+    const scrollRef = createRef<HTMLDivElement>()
+    const observedRef = createRef<HTMLDivElement>()
+    scrollRef.current = scroller
+    observedRef.current = observed
+    renderHook(() => useAutoFollowOutput(scrollRef, observedRef))
+
+    act(() => resizeCallback?.([], {} as ResizeObserver))
+    await act(async () => vi.advanceTimersByTimeAsync(16))
+    expect(position).toBe(300)
+
+    act(() => {
+      scroller.dispatchEvent(new Event(PAUSE_FOLLOW_EVENT))
+    })
+    position = 50
+    height = 700
+    act(() => resizeCallback?.([], {} as ResizeObserver))
+    await act(async () => vi.advanceTimersByTimeAsync(16))
+    expect(position).toBe(50)
   })
 
   it('re-arms following on a new request only when the reader is at the bottom', async () => {
