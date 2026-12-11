@@ -11,7 +11,7 @@ describe('ContextRing', () => {
     const trigger = screen.getByRole('button', { name: '查看上下文容量' })
     expect(trigger).toHaveAttribute(
       'title',
-      '上下文容量（按上次请求与当前输入估算）'
+      '上下文容量（上次输入 + 已生成回答，不含思考过程）'
     )
 
     fireEvent.click(trigger)

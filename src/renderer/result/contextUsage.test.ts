@@ -33,10 +33,38 @@ describe('estimateContextUsage', () => {
     ).toEqual({ tokens: 2_004, source: 'usage' })
   })
 
-  it('prefers provider total tokens as the completed-turn context size', () => {
+  it('uses input tokens plus the final answer even when the provider total is larger', () => {
     expect(
       estimateContextUsage({
         usageInputTokens: 1_000,
+        usageTotalTokens: 3_000,
+        turns,
+        draft: '继续',
+        draftAttachmentCount: 0
+      })
+    ).toEqual({ tokens: 1_004, source: 'usage' })
+  })
+
+  it('does not count thinking tokens that will not be replayed', () => {
+    // A reasoning-heavy turn can report 30k total while its final answer is
+    // short; the next context only carries the 2k prompt and that answer.
+    expect(
+      estimateContextUsage({
+        usageInputTokens: 2_000,
+        usageTotalTokens: 31_423,
+        turns: [
+          { role: 'user' as const, content: '画一个svg', attachments: [] },
+          { role: 'assistant' as const, content: '下面是一个示例。', attachments: [] }
+        ],
+        draft: '',
+        draftAttachmentCount: 0
+      })
+    ).toEqual({ tokens: 2_008, source: 'usage' })
+  })
+
+  it('falls back to provider total tokens when input tokens are unavailable', () => {
+    expect(
+      estimateContextUsage({
         usageTotalTokens: 3_000,
         turns,
         draft: '继续',

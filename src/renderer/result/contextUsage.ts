@@ -75,17 +75,11 @@ export function estimateContextUsage({
   const draftTokens =
     estimateTokenCount(draft) + draftAttachmentCount * IMAGE_TOKEN_ESTIMATE
 
-  // The next request carries the last prompt plus the answer it produced and
-  // the current draft. Total tokens is exactly that size for the completed
-  // turn, so prefer it over the prompt-only count.
-  if (
-    usageTotalTokens !== undefined &&
-    usageTotalTokens > 0 &&
-    !questionRetracted
-  ) {
-    return { tokens: usageTotalTokens + draftTokens, source: 'usage' }
-  }
-
+  // Context capacity is the prompt the next request will carry: the last
+  // prompt plus the final answer text, not the provider's total. Reasoning
+  // models count their hidden thinking in completion tokens and that thinking
+  // is not replayed, so total would overstate the context (and make the ring
+  // jump by tens of thousands between turns).
   if (
     usageInputTokens !== undefined &&
     usageInputTokens > 0 &&
@@ -94,6 +88,16 @@ export function estimateContextUsage({
     const lastAssistant = [...turns].reverse().find((turn) => turn.role === 'assistant')
     const answerTokens = lastAssistant ? estimateTokenCount(lastAssistant.content) : 0
     return { tokens: usageInputTokens + answerTokens + draftTokens, source: 'usage' }
+  }
+
+  // Some gateways expose only a total. Use it as a fallback; unlike the input
+  // count it may include thinking tokens, so it is the less accurate anchor.
+  if (
+    usageTotalTokens !== undefined &&
+    usageTotalTokens > 0 &&
+    !questionRetracted
+  ) {
+    return { tokens: usageTotalTokens + draftTokens, source: 'usage' }
   }
 
   const historyTokens = turns.reduce(

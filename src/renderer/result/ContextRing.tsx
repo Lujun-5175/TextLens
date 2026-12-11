@@ -69,7 +69,7 @@ export function ContextRing({
         aria-controls={open ? popoverId : undefined}
         title={
           source === 'usage'
-            ? '上下文容量（按上次请求与当前输入估算）'
+            ? '上下文容量（上次输入 + 已生成回答，不含思考过程）'
             : '上下文容量（本地估算）'
         }
         onClick={() => setOpen((current) => !current)}
