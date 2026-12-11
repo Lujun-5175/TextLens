@@ -54,6 +54,7 @@ objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSGeometry", "NS
 
 [target.'cfg(target_os = "windows")'.dependencies]
 tauri-plugin-single-instance = "2.4.3"
+webview2-com = "0.38.2"
 windows = { version = "0.61.3", features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",

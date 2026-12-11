@@ -1,6 +1,7 @@
 import { StreamingText } from './StreamingText'
 import { AskHistoryMenu } from './AskHistoryMenu'
 import { AnswerOutline } from './AnswerOutline'
+import { AnswerSearch } from './AnswerSearch'
 import {
   useCallback,
   useEffect,
@@ -2478,6 +2479,12 @@ function ResultSessionApp({
       </ResultContentFrame>
 
       <AnswerOutline
+        scrollRef={contentRef}
+        enabled={status === 'completed'}
+        contentKey={requestId ?? ''}
+      />
+
+      <AnswerSearch
         scrollRef={contentRef}
         enabled={status === 'completed'}
         contentKey={requestId ?? ''}

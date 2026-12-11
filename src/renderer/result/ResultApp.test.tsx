@@ -764,6 +764,30 @@ describe('ResultApp window interactions', () => {
     ).toBeInTheDocument()
   })
 
+  it('finds text with Ctrl+F and steps through matches', async () => {
+    const content = '## 标题\n\n注意力机制很重要。\n\n再强调一次注意力。'
+    await renderResult(resultSnapshot({
+      content,
+      contentScalarCount: countUnicodeScalars(content)
+    }))
+
+    await screen.findByRole('heading', { name: '标题' }, { timeout: 15_000 })
+    fireEvent.keyDown(document, { key: 'f', ctrlKey: true })
+    const input = await screen.findByRole('searchbox', { name: '搜索答案' })
+    fireEvent.change(input, { target: { value: '注意力' } })
+
+    expect(await screen.findByText('1 / 2')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '下一个匹配' }))
+    expect(screen.getByText('2 / 2')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '上一个匹配' }))
+    expect(screen.getByText('1 / 2')).toBeInTheDocument()
+
+    fireEvent.keyDown(input, { key: 'Escape' })
+    await waitFor(() =>
+      expect(screen.queryByRole('searchbox', { name: '搜索答案' })).not.toBeInTheDocument()
+    )
+  })
+
   it('hides the outline while the answer is still streaming', async () => {
     const content = '## 第一节\n\n正文\n\n## 第二节\n\n正文'
     await renderResult({

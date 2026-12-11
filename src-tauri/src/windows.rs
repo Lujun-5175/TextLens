@@ -1424,6 +1424,8 @@ impl WindowCoordinator {
         let window = app
             .get_webview_window(label)
             .ok_or_else(|| result_reveal_error("result window no longer exists"))?;
+        #[cfg(target_os = "windows")]
+        disable_result_browser_accelerators(&window);
         prepare_result_window(&window, pinned, source_fullscreen, placement)?;
         self.set_result_reveal_phase(
             label,
@@ -3292,6 +3294,30 @@ fn result_show_activation(pinned: bool, source_fullscreen: bool) -> ResultShowAc
         topmost: pinned || source_fullscreen,
         focus: !source_fullscreen,
     }
+}
+
+#[cfg(target_os = "windows")]
+fn disable_result_browser_accelerators(window: &WebviewWindow) {
+    // WebView2 otherwise owns Ctrl+F and paints its own light find bar over the
+    // result window. The renderer implements a themed, content-scoped find; turn
+    // off the browser-owned accelerators for this webview only. Editing
+    // shortcuts (Ctrl+C/V/X) are handled by the web content, not this switch.
+    let _ = window.with_webview(|webview| {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+        use windows::core::Interface;
+
+        let controller = webview.controller();
+        let Ok(core) = (unsafe { controller.CoreWebView2() }) else {
+            return;
+        };
+        let Ok(settings) = (unsafe { core.Settings() }) else {
+            return;
+        };
+        let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() else {
+            return;
+        };
+        let _ = unsafe { settings3.SetAreBrowserAcceleratorKeysEnabled(false) };
+    });
 }
 
 #[cfg(target_os = "windows")]
