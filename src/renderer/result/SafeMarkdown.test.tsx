@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { SafeMarkdown } from './SafeMarkdown'
@@ -555,5 +555,48 @@ describe('SafeMarkdown', () => {
     )
 
     expect(screen.getAllByRole('button', { name: '复制代码' })).toHaveLength(2)
+  })
+
+  it('opens a larger SVG view, zooms, and closes with Escape', async () => {
+    render(
+      <SafeMarkdown
+        content={
+          '```svg\n' +
+          '<svg viewBox="0 0 100 100"><title>主题</title><text x="10" y="20">标签</text></svg>\n' +
+          '```'
+        }
+        onOpenExternal={() => undefined}
+      />
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: '放大配图' }))
+    const dialog = await screen.findByRole('dialog', { name: '主题' })
+    fireEvent.click(within(dialog).getByRole('button', { name: '放大' }))
+    expect(within(dialog).getByText('150%')).toBeInTheDocument()
+
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '放大配图' })).toHaveFocus()
+    )
+  })
+
+  it('shows the fence language and toggles wrapping for that block', () => {
+    const { container } = render(
+      <SafeMarkdown
+        content={'```ts\nconst answer = 42\n```'}
+        onOpenExternal={() => undefined}
+      />
+    )
+
+    expect(container.querySelector('.markdown-code-block__lang')).toHaveTextContent('ts')
+    const block = container.querySelector('.markdown-code-block')
+    const wrap = screen.getByRole('button', { name: '自动换行' })
+    expect(wrap).toHaveAttribute('aria-pressed', 'false')
+
+    fireEvent.click(wrap)
+
+    expect(wrap).toHaveAttribute('aria-pressed', 'true')
+    expect(block).toHaveAttribute('data-wrap', 'true')
   })
 })

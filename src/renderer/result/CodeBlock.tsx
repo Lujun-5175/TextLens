@@ -13,6 +13,7 @@ import {
 } from 'react'
 import type { ExtraProps } from 'react-markdown'
 
+import { SvgLightbox } from './SvgLightbox'
 import { renderSvgBlock } from './svgBlock'
 
 type PreProps = ComponentPropsWithoutRef<'pre'> & ExtraProps
@@ -24,6 +25,13 @@ const COPY_FEEDBACK_MS = 1_500
 
 const COPY_LABELS: Record<CopyState, string> = {
   idle: '复制代码',
+  copied: '已复制',
+  failed: '复制失败'
+}
+
+/** Short visible labels for the code block bar; the aria-label stays explicit. */
+const COPY_TEXT: Record<CopyState, string> = {
+  idle: '复制',
   copied: '已复制',
   failed: '复制失败'
 }
@@ -91,7 +99,10 @@ function codeLanguageOf(children: ReactNode): string | null {
 export function MarkdownPre({ children, node: _node, ...rest }: PreProps): JSX.Element {
   const [copyState, setCopyState] = useState<CopyState>('idle')
   const [showSource, setShowSource] = useState(false)
+  const [wrap, setWrap] = useState(false)
+  const [lightboxOpen, setLightboxOpen] = useState(false)
   const resetTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const zoomButtonRef = useRef<HTMLButtonElement>(null)
   const sourcePanelId = useId()
   const code = codeTextOf(children)
   const language = codeLanguageOf(children)
@@ -133,66 +144,113 @@ export function MarkdownPre({ children, node: _node, ...rest }: PreProps): JSX.E
     }
   }, [code, flash])
 
+  const closeLightbox = useCallback((): void => {
+    setLightboxOpen(false)
+    window.requestAnimationFrame(() => zoomButtonRef.current?.focus())
+  }, [])
+
   if (svg) {
     return (
-      <figure className="markdown-svg">
-        <div
-          className="markdown-svg__canvas"
-          dangerouslySetInnerHTML={{ __html: svg.html }}
-        />
-        <figcaption>
-          {(svg.title || svg.description) && (
-            <span className="markdown-svg__caption">
-              {svg.title && <strong>{svg.title}</strong>}
-              {svg.description && <span>{svg.description}</span>}
+      <>
+        <figure className="markdown-svg">
+          <div
+            className="markdown-svg__canvas"
+            title="点击放大"
+            onClick={() => setLightboxOpen(true)}
+            dangerouslySetInnerHTML={{ __html: svg.html }}
+          />
+          <figcaption>
+            {(svg.title || svg.description) && (
+              <span className="markdown-svg__caption">
+                {svg.title && <strong>{svg.title}</strong>}
+                {svg.description && <span>{svg.description}</span>}
+              </span>
+            )}
+            <span className="markdown-svg__actions">
+              <button
+                ref={zoomButtonRef}
+                type="button"
+                className="markdown-svg__action"
+                aria-label="放大配图"
+                onClick={() => setLightboxOpen(true)}
+              >
+                放大
+              </button>
+              <button
+                type="button"
+                className="markdown-svg__action"
+                aria-expanded={showSource}
+                aria-controls={sourcePanelId}
+                onClick={() => setShowSource((current) => !current)}
+              >
+                {showSource ? '隐藏源码' : '源码'}
+              </button>
+              <button
+                type="button"
+                className="markdown-svg__action"
+                data-copy-state={copyState}
+                aria-label={SVG_COPY_LABELS[copyState]}
+                onClick={() => {
+                  void copy()
+                }}
+              >
+                {SVG_COPY_LABELS[copyState]}
+              </button>
             </span>
+          </figcaption>
+          {showSource && (
+            <pre className="markdown-svg__source" id={sourcePanelId}>
+              <code>{code}</code>
+            </pre>
           )}
-          <span className="markdown-svg__actions">
-            <button
-              type="button"
-              className="markdown-svg__action"
-              aria-expanded={showSource}
-              aria-controls={sourcePanelId}
-              onClick={() => setShowSource((current) => !current)}
-            >
-              {showSource ? '隐藏源码' : '源码'}
-            </button>
-            <button
-              type="button"
-              className="markdown-svg__action"
-              data-copy-state={copyState}
-              aria-label={SVG_COPY_LABELS[copyState]}
-              onClick={() => {
-                void copy()
-              }}
-            >
-              {SVG_COPY_LABELS[copyState]}
-            </button>
-          </span>
-        </figcaption>
-        {showSource && (
-          <pre className="markdown-svg__source" id={sourcePanelId}>
-            <code>{code}</code>
-          </pre>
+        </figure>
+        {lightboxOpen && (
+          <SvgLightbox
+            html={svg.html}
+            title={svg.title}
+            description={svg.description}
+            copyLabel={SVG_COPY_LABELS[copyState]}
+            copyState={copyState}
+            onCopy={() => {
+              void copy()
+            }}
+            onClose={closeLightbox}
+          />
         )}
-      </figure>
+      </>
     )
   }
 
   return (
-    <div className="markdown-code-block">
+    <div className="markdown-code-block" data-wrap={wrap ? 'true' : undefined}>
+      <div className="markdown-code-block__bar">
+        <span className="markdown-code-block__lang">{language ?? 'code'}</span>
+        <span className="markdown-code-block__actions">
+          <button
+            type="button"
+            className="markdown-code-block__action"
+            aria-label="自动换行"
+            aria-pressed={wrap}
+            title={wrap ? '关闭自动换行' : '自动换行'}
+            onClick={() => setWrap((current) => !current)}
+          >
+            换行
+          </button>
+          <button
+            type="button"
+            className="markdown-code-block__action"
+            data-copy-state={copyState}
+            aria-label={COPY_LABELS[copyState]}
+            title={COPY_LABELS[copyState]}
+            onClick={() => {
+              void copy()
+            }}
+          >
+            {COPY_TEXT[copyState]}
+          </button>
+        </span>
+      </div>
       <pre {...rest}>{children}</pre>
-      <button
-        type="button"
-        className="markdown-code-block__copy"
-        data-copy-state={copyState}
-        aria-label={COPY_LABELS[copyState]}
-        onClick={() => {
-          void copy()
-        }}
-      >
-        {COPY_LABELS[copyState]}
-      </button>
     </div>
   )
 }

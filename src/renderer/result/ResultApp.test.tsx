@@ -1687,7 +1687,7 @@ describe('ResultApp window interactions', () => {
     )
 
     expect(screen.getByTestId('result-thinking')).toBeInTheDocument()
-    // Badge-only chrome (no「思考过程」); live state still auto-expands body.
+    // Label-only chrome (no「思考过程」); live state still auto-expands body.
     expect(screen.queryByText('思考过程')).not.toBeInTheDocument()
     expect(screen.getByText('思考')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /思考中/ })).toHaveAttribute(

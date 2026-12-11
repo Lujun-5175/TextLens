@@ -29,6 +29,7 @@ import {
   Pin,
   RefreshCw,
   Settings2,
+  Sparkles,
   Square,
   X
 } from 'lucide-react'
@@ -344,12 +345,13 @@ function ThinkingPanel(): JSX.Element | null {
         }}
       >
         <span className="result-thinking__title">
-          <span
-            className={`result-thinking__badge ${live ? 'result-thinking__badge--live' : ''}`}
+          {live && <span className="result-thinking__pulse" aria-hidden="true" />}
+          <Sparkles
+            className="result-thinking__icon"
+            size={13}
             aria-hidden="true"
-          >
-            思考
-          </span>
+          />
+          <span className="result-thinking__label">思考</span>
         </span>
         <span className="result-thinking__meta" aria-hidden="true">
           <ChevronDown size={12} className={expanded ? 'is-expanded' : ''} />
